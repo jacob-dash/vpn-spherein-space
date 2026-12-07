@@ -1,0 +1,16 @@
+{
+  "name": "sphere-vpn",
+  "version": "1.0.0",
+  "private": true,
+  "description": "vpn.spherein.space: Cloudflare WARP + Tor exits behind the sphere-auth gateway, reachable from anywhere through the Cloudflare tunnel.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "tunnel:add": "node scripts/tunnel-add.mjs add",
+    "tunnel:remove": "node scripts/tunnel-add.mjs remove"
+  },
+  "engines": { "node": ">=20" },
+  "repository": { "type": "git", "url": "https://github.com/jacob-dash/vpn-spherein-space.git" },
+  "license": "MIT"
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d0d0d">
+<title>VPN</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/qrcode.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<h1 class="visually-hidden">VPN</h1>
+<section id="summary" class="summary" aria-label="Summary"><div class="stat"><span>VPN</span><b>Loading…</b><small>&nbsp;</small></div></section>
+
+<div class="columns">
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Exits</h2>
+      <span class="sub" id="exits-sub">Choose where your traffic comes out</span>
+      <button id="test-all" class="icon-btn head-action" type="button" title="Test every exit and the remote path" aria-label="Test every exit and the remote path"></button>
+    </div>
+    <div id="exits" class="exits" role="radiogroup" aria-label="Default exit"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Devices</h2>
+      <span class="sub">Add a profile to your VPN app</span>
+      <button id="rotate" class="link danger head-action" type="button">Replace links</button>
+    </div>
+    <div id="profiles" class="profiles"></div>
+    <p class="hint">Hiddify, v2rayN, v2rayNG or Streisand: import a link, then turn on VPN mode. Treat links like passwords.</p>
+  </section>
+</div>
+
+<details class="panel details">
+  <summary><h2>Details</h2><span class="sub" id="details-sub"></span></summary>
+  <div class="detail-grid">
+    <div><h3>This PC</h3><dl class="facts" id="local"></dl></div>
+    <div><h3>Engine</h3><dl class="facts" id="engine"></dl></div>
+    <div><h3>Traffic</h3><dl class="facts" id="traffic"></dl></div>
+  </div>
+</details>
+
+<dialog id="qr-dialog">
+  <form method="dialog" class="qr-box">
+    <h2 id="qr-title"></h2>
+    <div id="qr" class="qr"></div>
+    <p class="sub">In your VPN app, choose “Add from QR code”.</p>
+    <button class="btn">Done</button>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
