@@ -28,6 +28,13 @@ pointing at `127.0.0.1` doesn't get through). The *Tor* profile hands hostnames 
 unresolved; the *Default exit* profile resolves them first (over DoH through WARP), even
 while Tor is the default.
 
+UDP from remote devices never uses the Direct exit. sing-box picks a UDP association's
+route from its first packet, and later packets in the same association can name any
+address, so through Direct a device could reach this PC or the LAN. Remote UDP goes
+through WARP instead (on the *Default exit* profile it is sent to Tor, and so fails,
+while Tor is the default), and the *Tor* profile refuses UDP outright, since Tor can't
+carry it.
+
 ## Security model
 
 - The control page and `/api` only answer requests the gateway signed for a signed-in
@@ -49,7 +56,7 @@ while Tor is the default.
    `127.0.0.1:2081` is WARP only, `127.0.0.1:2082` is Tor only.
 
 The page tests every exit (exit IP, country, WARP/Tor confirmation, response time,
-download speed) at start and every 30 minutes, plus a full remote-path test that
+download speed from a 5 MB file, 1 MB through Tor) at start and every 30 minutes, plus a full remote-path test that
 connects through `vpn.spherein.space:443` like a phone does. Remote speed is limited by
 the home connection's **upload**, since everything a remote device downloads leaves
 the house upstream.
@@ -62,7 +69,7 @@ only keeps scanners out. **Replace all links…** issues new UUIDs.
 | | |
 | --- | --- |
 | Service | scheduled task **SphereVPN** (`scripts/install-task.ps1`, hidden via `scripts/sphere-vpn-hidden.vbs`); it starts and restarts sing-box and Tor itself |
-| Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key) |
+| Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key). Pinned in `bin.sha256`, see below |
 | Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, ingress backups |
 | Gateway | `vpn.spherein.space` in sphere-auth's `sphere.config.json`: `enforce`, `"openFile": "%LOCALAPPDATA%\\sphere-vpn\\gateway-open.json"` (written by this service on every save) |
 | Tunnel | Needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_TUNNEL_ID` (or `CLOUDFLARE_CONFIG` pointing at a JSON file with them). `npm run tunnel:add` adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse. `npm run tunnel:remove` undoes it |
@@ -70,3 +77,26 @@ only keeps scanners out. **Replace all links…** issues new UUIDs.
 
 Restart: stop the node process listening on 127.0.0.1:8850, then `schtasks /Run /TN SphereVPN`
 (`schtasks /End` alone leaves node running).
+
+Bad requests are answered 400 and logged; uncaught errors are logged and the server keeps
+running. The tunnel takes at most 64 connections at once and drops one where sing-box or
+the device has sent nothing 10 s after the upgrade. A crashed sing-box or Tor restarts
+with a backoff that resets after a minute of uptime.
+
+## Binary integrity
+
+`bin.sha256` lists the SHA-256 of every binary under `%LOCALAPPDATA%\sphere-vpn\bin` that
+runs (sing-box, tor, and the lyrebird and conjure-client transports Tor can launch), by
+path relative to that folder. Before starting sing-box or Tor the server hashes them. On a
+mismatch, a missing file or a missing entry it logs a line starting `INTEGRITY:` to
+`server.log`, does not start that process (`/healthz` turns not-ok, the page's process
+list shows it as blocked) and checks again every 5 minutes.
+
+After a deliberate upgrade (verify the download's signature or published checksum first):
+
+1. Replace the files in `bin`.
+2. From the `bin` folder in Git Bash, write the new hashes into the repo:
+   `sha256sum sing-box.exe tor/tor.exe tor/pluggable_transports/lyrebird.exe tor/pluggable_transports/conjure-client.exe > <repo>/bin.sha256`
+   (in PowerShell, `Get-FileHash -Algorithm SHA256` works too: one `<hash>  <relative path>`
+   line per file).
+3. Update the versions in the table above, commit `bin.sha256`, and restart the service.

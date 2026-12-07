@@ -13,7 +13,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveState, singBoxConfig, torrc, vlessLink } from './config.js';
+import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveState, singBoxConfig, torrc, udpExit, vlessLink } from './config.js';
 import { testExit, testRemote } from './probe.js';
 import { register } from './warp.js';
 
@@ -21,6 +21,10 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const PUBLIC = path.join(ROOT, 'public');
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 fs.mkdirSync(path.join(DATA, 'tor-data'), { recursive: true });
+
+// A bad request must never take the server down (and sing-box and Tor with it).
+process.on('uncaughtException', (e) => log('uncaught exception (kept running):', e?.stack || e));
+process.on('unhandledRejection', (e) => log('unhandled rejection (kept running):', e?.stack || e));
 
 // ------------------------------------------------------------------ state ----
 const state = loadState();
@@ -42,10 +46,51 @@ await new Promise((r) => execFile('powershell.exe', ['-NoProfile', '-Command',
   `Get-Process sing-box,tor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '${BIN}\\*' } | Stop-Process -Force`],
 { windowsHide: true }, () => r()));
 
+// ------------------------------------------------------------- integrity ----
+// bin.sha256 in the repo pins the exact sing-box, Tor and pluggable-transport builds.
+// A binary that doesn't match (swapped, patched, half-copied) is never started.
+const MANIFEST = path.join(ROOT, 'bin.sha256');
+const pinned = new Map();
+try {
+  for (const line of fs.readFileSync(MANIFEST, 'utf8').split(/\r?\n/)) {
+    const m = line.match(/^([0-9a-f]{64})\s+\*?(\S.*)$/i);
+    if (m) pinned.set(path.normalize(path.join(BIN, m[2].trim())), m[1].toLowerCase());
+  }
+} catch (e) { log('INTEGRITY: cannot read bin.sha256:', e.message); }
+const verified = new Map();   // file -> "size:mtime" it was last verified at
+function binaryOk(file) {
+  const key = path.normalize(file);
+  const want = pinned.get(key);
+  const rel = path.relative(BIN, key);
+  if (!want) { log(`INTEGRITY: ${rel} is not listed in bin.sha256; refusing to start it`); return false; }
+  let st;
+  try { st = fs.statSync(key); } catch (e) { log(`INTEGRITY: ${rel} is missing; refusing to start it`); return false; }
+  const stamp = `${st.size}:${st.mtimeMs}`;
+  if (verified.get(key) === stamp) return true;
+  const got = crypto.createHash('sha256').update(fs.readFileSync(key)).digest('hex');
+  if (got !== want) {
+    log(`INTEGRITY: ${rel} sha256 ${got} does not match bin.sha256 (${want}); REFUSING TO START IT. `
+      + 'If this was a deliberate upgrade, update bin.sha256 (see README).');
+    verified.delete(key);
+    return false;
+  }
+  verified.set(key, stamp);
+  return true;
+}
+// Tor launches the pluggable transports itself, so check them before Tor starts.
+const torHelpers = [...pinned.keys()].filter((f) => f.startsWith(path.join(BIN, 'tor', 'pluggable_transports')));
+
 const procs = {};
 function supervise(name, exe, args, onLine) {
-  const p = procs[name] = { name, child: null, startedAt: null, restarts: 0, lastExit: null, stopping: false };
+  const p = procs[name] = { name, child: null, startedAt: null, restarts: 0, failures: 0, lastExit: null, stopping: false,
+    expectExit: false, blocked: null };
   const start = () => {
+    if (![exe, ...(name === 'tor' ? torHelpers : [])].every(binaryOk)) {
+      p.blocked = 'binary failed its integrity check';
+      setTimeout(start, 5 * 60_000);   // re-checked, so restoring the right file recovers without a restart
+      return;
+    }
+    p.blocked = null;
     p.child = spawn(exe, args, { cwd: DATA, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     p.startedAt = Date.now();
     let buf = '';
@@ -56,8 +101,13 @@ function supervise(name, exe, args, onLine) {
       p.child = null;
       p.lastExit = { code, at: new Date().toISOString() };
       if (p.stopping) return;
+      // A deliberate kill (new links) restarts at once and doesn't count as a crash.
+      if (p.expectExit) { p.expectExit = false; setTimeout(start, 500); return; }
       p.restarts++;
-      const wait = Math.min(60_000, 2000 * 2 ** Math.min(p.restarts, 5));
+      // The backoff only grows while it keeps crashing: a run of a minute or more resets it.
+      if (Date.now() - p.startedAt >= 60_000) p.failures = 0;
+      p.failures++;
+      const wait = Math.min(60_000, 2000 * 2 ** Math.min(p.failures - 1, 5));
       log(`${name} exited (${code}); starting it again in ${wait / 1000}s`);
       setTimeout(start, wait);
     });
@@ -199,7 +249,7 @@ async function snapshot() {
     exit,
     health: health(),
     processes: Object.fromEntries(Object.values(procs).map((p) => [p.name,
-      { running: !!p.child, since: p.child ? new Date(p.startedAt).toISOString() : null, restarts: p.restarts, lastExit: p.lastExit }])),
+      { running: !!p.child, since: p.child ? new Date(p.startedAt).toISOString() : null, restarts: p.restarts, lastExit: p.lastExit, blocked: p.blocked }])),
     testing: !!testing,
     results,
     traffic: await traffic(),
@@ -210,9 +260,13 @@ async function snapshot() {
   };
 }
 
+function pathOf(rawUrl) {
+  try { return new URL(rawUrl, 'http://x').pathname; } catch { return null; }
+}
+
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const p = url.pathname;
+  const p = pathOf(req.url);
+  if (p == null) return send(res, 400, { error: 'Bad request' });
   try {
     if (p === '/healthz') return send(res, 200, health());
     const who = signedIn(req);
@@ -231,6 +285,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/exit') {
       if (!EXITS.includes(body.exit)) return send(res, 400, { error: 'Unknown exit' });
       await api('PUT', '/proxies/exit', { name: body.exit });
+      await api('PUT', '/proxies/udp-exit', { name: udpExit(body.exit) });
       state.exit = body.exit; saveState(state);
       log(`${who.login} set the default exit to ${body.exit}`);
       return send(res, 200, { ok: true });
@@ -250,7 +305,8 @@ const server = http.createServer(async (req, res) => {
       state.wsPath = newWsPath();
       saveState(state);
       fs.writeFileSync(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
-      procs['sing-box'].child?.kill();   // the supervisor starts it again with the new users
+      const sb = procs['sing-box'];
+      if (sb.child) { sb.expectExit = true; sb.child.kill(); }   // the supervisor starts it again with the new users
       log(`${who.login} rotated the connection links`);
       return send(res, 200, { ok: true });
     }
@@ -262,9 +318,33 @@ const server = http.createServer(async (req, res) => {
 });
 
 // The tunnel: the secret path only, piped untouched to sing-box's VLESS inbound.
+// At most MAX_TUNNELS at once. A tunnel is dropped if, IDLE_HANDSHAKE_MS after the upgrade,
+// sing-box hasn't answered or the device hasn't sent anything (its first VLESS request
+// rides in the upgrade as early data, in the head bytes, or in a later frame).
+const MAX_TUNNELS = 64;
+const IDLE_HANDSHAKE_MS = 10_000;
+let tunnels = 0;
 server.on('upgrade', (req, socket, head) => {
-  const p = new URL(req.url, 'http://x').pathname;
+  socket.on('error', () => socket.destroy());
+  const p = pathOf(req.url);
+  if (p == null) { socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n'); return; }
   if (p !== state.wsPath) { socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n'); return; }
+  if (tunnels >= MAX_TUNNELS) {
+    log(`tunnel refused: ${tunnels} already open`);
+    socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n');
+    return;
+  }
+  tunnels++;
+  let counted = true;
+  const release = () => { if (counted) { counted = false; tunnels--; } };
+  // Counters, not 'data' listeners: a listener would start the socket flowing before
+  // the pipe exists and drop bytes.
+  const readAtUpgrade = socket.bytesRead;
+  const earlyData = !!req.headers['sec-websocket-protocol'] || !!head?.length;
+  const idle = setTimeout(() => {
+    const upSeen = up.bytesRead > 0, downSeen = earlyData || socket.bytesRead > readAtUpgrade;
+    if (!upSeen || !downSeen) { up.destroy(); socket.destroy(); }
+  }, IDLE_HANDSHAKE_MS);
   const up = net.connect(PORTS.vless, '127.0.0.1', () => {
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
@@ -275,8 +355,8 @@ server.on('upgrade', (req, socket, head) => {
   up.setNoDelay(true); socket.setNoDelay(true);
   up.on('error', () => socket.destroy());
   socket.on('error', () => up.destroy());
-  socket.on('close', () => up.destroy());
-  up.on('close', () => socket.destroy());
+  socket.on('close', () => { clearTimeout(idle); release(); up.destroy(); });
+  up.on('close', () => { clearTimeout(idle); release(); socket.destroy(); });
 });
 
 server.listen(PORTS.ui, '127.0.0.1', () => log(`sphere-vpn on http://127.0.0.1:${PORTS.ui} (WARP device ${state.warp.id.slice(0, 8)}…)`));

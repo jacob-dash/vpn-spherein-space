@@ -3,7 +3,7 @@
 //   identity   https://www.cloudflare.com/cdn-cgi/trace  -> exit IP, country, warp=on/off
 //   tor        https://check.torproject.org/api/ip       -> IsTor (Tor exit only)
 //   latency    median total time of three small HTTPS requests
-//   speed      a timed download from speed.cloudflare.com
+//   speed      a timed download from speed.cloudflare.com (5 MB, 1 MB through Tor)
 // The remote check goes the whole way a phone does: a throwaway sing-box client dials
 // vpn.spherein.space:443 (Cloudflare, the tunnel, the gateway, this server) with the
 // Default-exit profile and asks for the trace page through it.
@@ -53,7 +53,9 @@ export async function testExit(exit) {
     if (r.ok) times.push(Number(r.out) * 1000);
   }
   result.latencyMs = times.length ? Math.round(median(times)) : null;
-  const bytes = slow ? 5_000_000 : 25_000_000;
+  // Small payloads: this runs every 30 minutes on every exit (about 0.5 GB a day in all,
+  // down from 2.6 GB with 25 MB / 5 MB). Enough to tell good from poor on a home line.
+  const bytes = slow ? 1_000_000 : 5_000_000;
   const d = await curl([...via(port), '-o', 'NUL', '-w', '%{speed_download} %{size_download}', `https://speed.cloudflare.com/__down?bytes=${bytes}`], slow ? 40 : 25);
   const [bps, size] = d.out.trim().split(' ').map(Number);
   // A download cut off by --max-time still tells us the speed it reached.
@@ -71,6 +73,11 @@ const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }).on('error', reject);
 });
 
+const listening = (port) => new Promise((resolve) => {
+  const s = net.connect(port, '127.0.0.1', () => { s.destroy(); resolve(true); });
+  s.on('error', () => resolve(false));
+});
+
 export async function testRemote(state) {
   const started = new Date().toISOString();
   const port = await freePort();
@@ -84,7 +91,8 @@ export async function testRemote(state) {
   }));
   const child = spawn(path.join(BIN, 'sing-box.exe'), ['run', '-c', cfgPath], { windowsHide: true, stdio: 'ignore' });
   try {
-    await new Promise((r) => setTimeout(r, 1500));
+    // Wait until the throwaway client listens (a fixed 1.5 s was sometimes too short).
+    for (const until = Date.now() + 10_000; Date.now() < until && !(await listening(port));) await new Promise((r) => setTimeout(r, 250));
     const t0 = Date.now();
     const id = await identity(port, 25);
     if (id.error) return { exit: 'remote', ok: false, started, error: id.error };
