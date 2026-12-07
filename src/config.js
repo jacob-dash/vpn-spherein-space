@@ -74,6 +74,9 @@ const LOCAL_ONLY = [
     action: 'reject' },
 ];
 
+// The outbound for remote UDP on the Default-exit profile, given the default exit.
+export const udpExit = (exit) => (exit === 'tor' ? 'tor' : 'warp');
+
 export function singBoxConfig(s) {
   const w = s.warp;
   const [host, port] = (w.endpoint || 'engage.cloudflareclient.com:2408').split(':');
@@ -111,6 +114,10 @@ export function singBoxConfig(s) {
       { type: 'socks', tag: 'tor', server: '127.0.0.1', server_port: PORTS.torSocks, version: '5' },
       { type: 'direct', tag: 'direct' },
       { type: 'selector', tag: 'exit', outbounds: EXITS, default: s.exit, interrupt_exist_connections: false },
+      // UDP from remote devices on the Default-exit profile. Never Direct (see the route
+      // rules); the server switches it to 'tor' while Tor is the default, and Tor can't
+      // carry UDP, so those datagrams fail instead of leaving another way.
+      { type: 'selector', tag: 'udp-exit', outbounds: ['warp', 'tor'], default: udpExit(s.exit), interrupt_exist_connections: false },
     ],
     route: {
       rules: [
@@ -122,9 +129,17 @@ export function singBoxConfig(s) {
         // everything else is resolved here and checked again, so a public name that
         // points at 127.0.0.1 or 192.168.x.x can't get through.
         ...LOCAL_ONLY,
+        // sing-box routes a UDP association on its first packet only; later datagrams in
+        // the same association may name any address. Through Direct that would let a
+        // device reach 127.0.0.1 or the LAN, so remote UDP never takes Direct: it goes
+        // through WARP (where private addresses lead nowhere), and the Tor profile,
+        // which can't carry UDP, has it refused rather than sent around Tor.
+        { inbound: ['remote'], network: 'udp', auth_user: ['tor'], action: 'reject' },
         { auth_user: ['tor'], outbound: 'tor' },
         { inbound: ['remote'], action: 'resolve' },
         ...LOCAL_ONLY,
+        { inbound: ['remote'], network: 'udp', auth_user: ['auto'], outbound: 'udp-exit' },
+        { inbound: ['remote'], network: 'udp', outbound: 'warp' },
         { inbound: ['local-warp'], outbound: 'warp' },
         { inbound: ['local-tor'], outbound: 'tor' },
         { inbound: ['local-direct'], outbound: 'direct' },
