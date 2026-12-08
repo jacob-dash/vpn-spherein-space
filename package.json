@@ -6,9 +6,7 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "tunnel:add": "node scripts/tunnel-add.mjs add",
-    "tunnel:remove": "node scripts/tunnel-add.mjs remove"
+    "start": "node src/server.js"
   },
   "engines": { "node": ">=20" },
   "repository": { "type": "git", "url": "https://github.com/jacob-dash/vpn-spherein-space.git" },
