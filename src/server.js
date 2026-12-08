@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveState, singBoxConfig, torrc, udpExit, vlessLink } from './config.js';
 import { testExit, testRemote } from './probe.js';
+import { identity } from './sphere-auth.mjs';
 import { register } from './warp.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -183,29 +184,16 @@ function newTorIdentity() {
 }
 
 // ------------------------------------------------------------------- auth ----
-// The gateway signs every request from a signed-in visitor (X-Sphere-Auth, HMAC with
-// %LOCALAPPDATA%\sphere-auth\shared.key). Nothing else is trusted: not the Host header
-// (anyone who reaches the port can set it) and not guest links (a guest must never see
-// the connection links or change anything here).
-function authKey() {
-  try { return Buffer.from(fs.readFileSync(path.join(process.env.LOCALAPPDATA || '', 'sphere-auth', 'shared.key'), 'utf8').trim(), 'hex'); } catch { return null; }
-}
+// The gateway signs every request from a signed-in visitor (X-Sphere-Auth: v2 Ed25519 with
+// %LOCALAPPDATA%\sphere-auth\signing.pub, or v1 HMAC with shared.key; see sphere-auth.mjs).
+// Nothing else is trusted: not the Host header (anyone who reaches the port can set it) and
+// not guest links (a guest must never see the connection links or change anything here).
 function signedIn(req) {
   const host = String(req.headers.host || '').split(':')[0].toLowerCase();
-  const token = req.headers['x-sphere-auth'];
-  const k = authKey();
-  if (!k?.length || typeof token !== 'string' || host !== HOST) return null;
-  const [v, body, mac] = token.split('.');
-  if (v !== 'v1' || !body || !mac) return null;
-  const want = crypto.createHmac('sha256', k).update('v1.' + body).digest();
-  const got = Buffer.from(mac, 'base64url');
-  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
-  let p; try { p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
-  const now = Date.now() / 1000;
-  if (!p || p.host !== host || !(p.exp >= now) || !(p.iat <= now + 30)) return null;
-  const amr = Array.isArray(p.amr) ? p.amr : [];
-  if (amr.includes('guest') || p.login === 'guest' || p.guest) return null;
-  return { ...p, amr };
+  if (host !== HOST) return null;
+  const p = identity(req.headers['x-sphere-auth'], null, { expectHost: HOST });
+  if (!p || p.login === 'guest' || p.guest) return null;
+  return p;
 }
 // Replacing every link locks all devices out until they import again: only a session
 // made with the security key (or the PC's enrolment link) may do it.
@@ -318,45 +306,75 @@ const server = http.createServer(async (req, res) => {
 });
 
 // The tunnel: the secret path only, piped untouched to sing-box's VLESS inbound.
-// At most MAX_TUNNELS at once. A tunnel is dropped if, IDLE_HANDSHAKE_MS after the upgrade,
-// sing-box hasn't answered or the device hasn't sent anything (its first VLESS request
-// rides in the upgrade as early data, in the head bytes, or in a later frame).
+// A tunnel is "proven" once sing-box sends something after its 101 Switching Protocols
+// answer: that only happens after a VLESS request with a valid UUID (sing-box writes the
+// VLESS response header with the first bytes from the destination). Only proven tunnels
+// count against MAX_TUNNELS. Until then a tunnel is pending: at most MAX_PENDING_PER_IP per
+// visitor address (X-Forwarded-For, set by the gateway from CF-Connecting-IP) and
+// MAX_PENDING overall, and it is dropped if it hasn't proven itself within PROVE_MS. So
+// holding the path without a UUID can no longer fill the slots.
 const MAX_TUNNELS = 64;
-const IDLE_HANDSHAKE_MS = 10_000;
-let tunnels = 0;
+const MAX_PENDING = 128;
+const MAX_PENDING_PER_IP = 16;
+const PROVE_MS = 10_000;
+let tunnels = 0, pendingTotal = 0;
+const pendingByIp = new Map();
+const refuse = (socket, why) => {
+  log(`tunnel refused: ${why}`);
+  socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n');
+};
 server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   const p = pathOf(req.url);
   if (p == null) { socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n'); return; }
   if (p !== state.wsPath) { socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n'); return; }
-  if (tunnels >= MAX_TUNNELS) {
-    log(`tunnel refused: ${tunnels} already open`);
-    socket.end('HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n');
-    return;
-  }
-  tunnels++;
-  let counted = true;
-  const release = () => { if (counted) { counted = false; tunnels--; } };
-  // Counters, not 'data' listeners: a listener would start the socket flowing before
-  // the pipe exists and drop bytes.
-  const readAtUpgrade = socket.bytesRead;
-  const earlyData = !!req.headers['sec-websocket-protocol'] || !!head?.length;
-  const idle = setTimeout(() => {
-    const upSeen = up.bytesRead > 0, downSeen = earlyData || socket.bytesRead > readAtUpgrade;
-    if (!upSeen || !downSeen) { up.destroy(); socket.destroy(); }
-  }, IDLE_HANDSHAKE_MS);
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || socket.remoteAddress || '?';
+  if (tunnels >= MAX_TUNNELS) return refuse(socket, `${tunnels} already open`);
+  if (pendingTotal >= MAX_PENDING) return refuse(socket, `${pendingTotal} handshakes pending`);
+  if ((pendingByIp.get(ip) || 0) >= MAX_PENDING_PER_IP) return refuse(socket, 'too many handshakes pending from one address');
+  // pending -> proven -> released; each step happens at most once.
+  let stage = 'pending';
+  pendingTotal++; pendingByIp.set(ip, (pendingByIp.get(ip) || 0) + 1);
+  const unpend = () => {
+    pendingTotal--;
+    const n = (pendingByIp.get(ip) || 1) - 1;
+    if (n > 0) pendingByIp.set(ip, n); else pendingByIp.delete(ip);
+  };
+  const prove = () => {
+    if (stage !== 'pending') return;
+    unpend(); clearTimeout(idle);
+    stage = 'proven'; tunnels++;
+  };
+  const release = () => {
+    if (stage === 'pending') { unpend(); clearTimeout(idle); }
+    else if (stage === 'proven') tunnels--;
+    stage = 'done';
+  };
+  const idle = setTimeout(() => { if (stage === 'pending') { up.destroy(); socket.destroy(); } }, PROVE_MS);
+  // Watch what sing-box sends: the 101 answer's headers, then (proof) anything after them.
+  // A second 'data' listener next to the pipe sees the same chunks and takes nothing away.
+  let seen = Buffer.alloc(0);
+  const watch = (chunk) => {
+    seen = Buffer.concat([seen, chunk]);
+    const end = seen.indexOf('\r\n\r\n');
+    if (end >= 0 ? seen.length > end + 4 : seen.length > 16_384) {
+      up.off('data', watch); seen = null;
+      if (end >= 0) prove(); else { up.destroy(); socket.destroy(); }
+    }
+  };
   const up = net.connect(PORTS.vless, '127.0.0.1', () => {
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
     for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
     up.write(lines.join('\r\n') + '\r\n\r\n');
     if (head?.length) up.write(head);
     up.pipe(socket).pipe(up);
+    up.on('data', watch);
   });
   up.setNoDelay(true); socket.setNoDelay(true);
   up.on('error', () => socket.destroy());
   socket.on('error', () => up.destroy());
-  socket.on('close', () => { clearTimeout(idle); release(); up.destroy(); });
-  up.on('close', () => { clearTimeout(idle); release(); socket.destroy(); });
+  socket.on('close', () => { release(); up.destroy(); });
+  up.on('close', () => { release(); socket.destroy(); });
 });
 
 server.listen(PORTS.ui, '127.0.0.1', () => log(`sphere-vpn on http://127.0.0.1:${PORTS.ui} (WARP device ${state.warp.id.slice(0, 8)}…)`));
