@@ -14,6 +14,7 @@
 mod auth;
 mod config;
 mod probe;
+mod sphere_auth;
 mod util;
 
 use std::collections::HashMap;
