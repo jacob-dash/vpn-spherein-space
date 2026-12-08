@@ -68,15 +68,22 @@ only keeps scanners out. **Replace all links…** issues new UUIDs.
 
 | | |
 | --- | --- |
-| Service | scheduled task **SphereVPN** (`scripts/install-task.ps1`, hidden via `scripts/sphere-vpn-hidden.vbs`); it starts and restarts sing-box and Tor itself |
+| Service | scheduled task **SphereVPN** (`scripts/install-task.ps1`) runs `dist\sphere-vpn.exe`, the Rust port of `src/server.js` in `rust/` (about 2 MB of memory instead of Node's 59 MB). It starts and restarts sing-box and Tor itself. Build: `cargo build --release --manifest-path rust\Cargo.toml`, then copy `rust\target\release\sphere-vpn.exe` to `dist\`. The Node panel still works: `install-task.ps1 -Node` (hidden via `scripts/sphere-vpn-hidden.vbs`). A change to `src/` must be made in `rust/src/` too |
 | Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key). Pinned in `bin.sha256`, see below |
 | Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, ingress backups |
 | Gateway | `vpn.spherein.space` in sphere-auth's `sphere.config.json`: `enforce`, `"openFile": "%LOCALAPPDATA%\\sphere-vpn\\gateway-open.json"` (written by this service on every save) |
 | Tunnel | Needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_TUNNEL_ID` (or `CLOUDFLARE_CONFIG` pointing at a JSON file with them). `npm run tunnel:add` adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse. `npm run tunnel:remove` undoes it |
 | Status | `GET /healthz` (no sign-in needed locally; JSON with process and exit health) |
 
-Restart: stop the node process listening on 127.0.0.1:8850, then `schtasks /Run /TN SphereVPN`
-(`schtasks /End` alone leaves node running).
+Restart: stop the process listening on 127.0.0.1:8850 together with its children, wait for the
+task to finish, then start the task (`schtasks /End` alone leaves it running, and
+`schtasks /Run` straight after a kill is dropped). A restart also restarts sing-box and Tor,
+so connected devices drop for a few seconds.
+
+Logs are capped: `server.log` becomes `server.log.1` past 1 MB; `sing-box.log` and `tor.log`
+are moved to `.1` past 2 MB, when their process starts and every 30 minutes while it runs.
+The page's own files are served with an ETag and `Cache-Control: private, no-cache`, so a
+signed-in browser gets a 304 for them; `/api` answers stay `no-store`.
 
 Bad requests are answered 400 and logged; uncaught errors are logged and the server keeps
 running. The tunnel takes at most 64 connections at once and drops one where sing-box or

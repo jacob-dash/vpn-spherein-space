@@ -67,10 +67,13 @@ export function vlessLink(s, profile) {
 }
 
 // Addresses a remote device must never reach: private, loopback, link-local, CGNAT,
-// "this network", multicast and broadcast.
+// "this network", multicast and broadcast. ::ffff:0:0/96 (IPv4-mapped IPv6, e.g.
+// ::ffff:127.0.0.1) is refused whole: an IPv4 range never matches its mapped form, and
+// whether ip_is_private unmaps first is not something to rely on.
 const LOCAL_ONLY = [
   { inbound: ['remote'], ip_is_private: true, action: 'reject' },
-  { inbound: ['remote'], ip_cidr: ['0.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/3', '::/128', 'fe80::/10', 'fc00::/7', 'ff00::/8'],
+  { inbound: ['remote'], ip_cidr: ['0.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '224.0.0.0/3', '::/128', '::1/128', '::ffff:0:0/96',
+    'fe80::/10', 'fc00::/7', 'ff00::/8'],
     action: 'reject' },
 ];
 
