@@ -185,7 +185,7 @@ function newTorIdentity() {
 
 // ------------------------------------------------------------------- auth ----
 // The gateway signs every request from a signed-in visitor (X-Sphere-Auth: v2 Ed25519 with
-// %LOCALAPPDATA%\sphere-auth\signing.pub, or v1 HMAC with shared.key; see sphere-auth.mjs).
+// %LOCALAPPDATA%\sphere-auth\signing.pub; see sphere-auth.mjs, vendored from auth-spherein-space/clients).
 // Nothing else is trusted: not the Host header (anyone who reaches the port can set it) and
 // not guest links (a guest must never see the connection links or change anything here).
 function signedIn(req) {
