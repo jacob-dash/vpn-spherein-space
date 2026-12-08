@@ -72,7 +72,7 @@ only keeps scanners out. **Replace all links…** issues new UUIDs.
 | Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key). Pinned in `bin.sha256`, see below |
 | Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, ingress backups |
 | Gateway | `vpn.spherein.space` in sphere-auth's `sphere.config.json`: `enforce`, `"openFile": "%LOCALAPPDATA%\\sphere-vpn\\gateway-open.json"` (written by this service on every save) |
-| Tunnel | Needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `CLOUDFLARE_TUNNEL_ID` (or `CLOUDFLARE_CONFIG` pointing at a JSON file with them). `npm run tunnel:add` adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse. `npm run tunnel:remove` undoes it |
+| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- vpn.spherein.space` there adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse (`--dry-run` only looks); `node scripts/tunnel-add.mjs remove vpn.spherein.space` undoes it. Credentials come from Nova's config.json or the `CLOUDFLARE_*` variables |
 | Status | `GET /healthz` (no sign-in needed locally; JSON with process and exit health) |
 
 Restart: stop the process listening on 127.0.0.1:8850 together with its children, wait for the
