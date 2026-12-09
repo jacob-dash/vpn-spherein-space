@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveState, singBoxConfig, torrc, udpExit, vlessLink } from './config.js';
 import { testExit, testRemote } from './probe.js';
+import { isOwner } from './owners.js';
 import { identity } from './sphere-auth.mjs';
 import { register } from './warp.js';
 
@@ -193,8 +194,15 @@ function signedIn(req) {
   if (host !== HOST) return null;
   const p = identity(req.headers['x-sphere-auth'], null, { expectHost: HOST });
   if (!p || p.login === 'guest' || p.guest) return null;
+  // The gateway vouches for the account; only the owner's may in (owners.js).
+  if (!isOwner(p)) return null;
   return p;
 }
+// The secret tunnel path, compared in constant time. Lengths are not secret (/t/ + 24 characters).
+const sameSecret = (a, b) => {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
 // Replacing every link locks all devices out until they import again: only a session
 // made with the security key (or the PC's enrolment link) may do it.
 const strong = (who) => who.amr.includes('hwk') || who.amr.includes('enroll');
@@ -327,7 +335,7 @@ server.on('upgrade', (req, socket, head) => {
   socket.on('error', () => socket.destroy());
   const p = pathOf(req.url);
   if (p == null) { socket.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n'); return; }
-  if (p !== state.wsPath) { socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n'); return; }
+  if (!state.wsPath || !sameSecret(p, state.wsPath)) { socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n'); return; }
   const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || socket.remoteAddress || '?';
   if (tunnels >= MAX_TUNNELS) return refuse(socket, `${tunnels} already open`);
   if (pendingTotal >= MAX_PENDING) return refuse(socket, `${pendingTotal} handshakes pending`);

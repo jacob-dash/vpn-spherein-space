@@ -13,6 +13,7 @@
 
 mod auth;
 mod config;
+mod owners;
 mod probe;
 mod sphere_auth;
 mod util;
@@ -871,7 +872,7 @@ fn tunnel(mut client: TcpStream, req: Req) {
     let a = app();
     let Some(p) = path_of(&req.target) else { return raw_status(&mut client, "400 Bad Request") };
     let ws_path = lock(&a.state).get("wsPath").and_then(Value::as_str).unwrap_or("").to_string();
-    if ws_path.is_empty() || p != ws_path { return raw_status(&mut client, "404 Not Found"); }
+    if ws_path.is_empty() || !auth::same_secret(&p, &ws_path) { return raw_status(&mut client, "404 Not Found"); }
     let forwarded = req.joined("x-forwarded-for").unwrap_or_default();
     let mut ip = forwarded.split(',').next().unwrap_or("").trim().to_string();
     if ip.is_empty() { ip = client.peer_addr().map(|x| x.ip().to_string()).unwrap_or_else(|_| "?".into()); }
