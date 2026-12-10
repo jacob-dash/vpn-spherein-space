@@ -7,27 +7,25 @@
 //                                                  |                   `- page + /api (needs X-Sphere-Auth)
 //                                                  `- enforce: only <wsPath> passes without a portal session
 //
-// No console and no wrapper: the scheduled task starts this exe directly and it writes
-// %LOCALAPPDATA%\sphere-vpn\server.log itself.
+// No console and no wrapper: on Windows the scheduled task starts this exe directly and it
+// writes %LOCALAPPDATA%\sphere-vpn\server.log itself. On Linux systemd runs it and the log goes
+// to the journal (platform.rs has everything that differs between the two).
 #![windows_subsystem = "windows"]
 
 mod auth;
 mod config;
 mod owners;
+mod platform;
 mod probe;
 mod sphere_auth;
 mod sphere_kit;
 mod util;
 
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -36,87 +34,16 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use config::{join, Paths, Ports, EXITS, HOST, PROFILES};
-use probe::NO_WINDOW;
+use platform::{EXE, SEP};
 use util::{iso, now_iso, pretty, spawn_thread, truthy};
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
-    fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
-    fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
-    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-    fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
-    fn CloseHandle(handle: *mut c_void) -> i32;
-}
-
 // ------------------------------------------------------------------- job ----
-// sing-box, Tor and the remote-test client live in a kill-on-close job: however the panel
-// ends (crash, abort, taskkill without /T), Windows ends them too, so no orphan keeps the ports.
-#[repr(C)]
-#[derive(Default)]
-struct BasicLimit {
-    per_process_user_time: i64,
-    per_job_user_time: i64,
-    limit_flags: u32,
-    min_working_set: usize,
-    max_working_set: usize,
-    active_process_limit: u32,
-    affinity: usize,
-    priority_class: u32,
-    scheduling_class: u32,
-}
-#[repr(C)]
-#[derive(Default)]
-struct ExtendedLimit {
-    basic: BasicLimit,
-    io: [u64; 6],
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory: usize,
-    peak_job_memory: usize,
-}
-const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
-
-fn make_job() -> Option<usize> {
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-        if job.is_null() { return None; }
-        let mut info = ExtendedLimit::default();
-        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-            &info as *const ExtendedLimit as *const c_void, std::mem::size_of::<ExtendedLimit>() as u32);
-        if ok == 0 { CloseHandle(job); return None; }
-        Some(job as usize)
-    }
-}
-
+// sing-box, Tor and the remote-test client end with the panel however it ends (crash, abort,
+// taskkill without /T, SIGKILL), so no orphan keeps the ports: a kill-on-close job on Windows,
+// a process group with PR_SET_PDEATHSIG on Linux (platform.rs).
 fn into_job(job: Option<usize>, child: &Child) {
-    if let Some(j) = job {
-        if unsafe { AssignProcessToJobObject(j as *mut c_void, child.as_raw_handle()) } == 0 {
-            log!("could not put PID {} in the panel's job: {}", child.id(), std::io::Error::last_os_error());
-        }
-    }
-}
-
-// Ends a process from an earlier run, but only if that PID still runs `exe` (a PID can be reused).
-fn end_leftover(pid: u32, exe: &str) {
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() { return; }
-        let mut buf = vec![0u16; 1024];
-        let mut len = buf.len() as u32;
-        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            if name.eq_ignore_ascii_case(exe) {
-                log!("ending leftover {exe} (PID {pid}) from an earlier run");
-                TerminateProcess(h, 1);
-            }
-        }
-        CloseHandle(h);
+    if let Err(e) = platform::into_job(job, child) {
+        log!("could not put PID {} in the panel's job: {e}", child.id());
     }
 }
 
@@ -147,7 +74,7 @@ struct ProcInfo {
 struct Proc {
     name: &'static str,
     info: Mutex<ProcInfo>,
-    handle: Mutex<Option<usize>>,   // the running child's process handle, for a deliberate kill
+    handle: Mutex<Option<usize>>,   // the running child's handle (Windows) or PID (Linux), for a deliberate kill
     pid: Mutex<Option<(u32, String)>>,   // its PID and exe, for children.pids
 }
 impl Proc {
@@ -202,7 +129,7 @@ fn read_manifest(paths: &Paths) -> Vec<(String, String)> {
                 if name.len() == rest.len() { continue; }
                 let name = name.strip_prefix('*').unwrap_or(name).trim();
                 if name.is_empty() { continue; }
-                let file = join(&paths.bin, &name.replace('/', "\\"));
+                let file = join(&paths.bin, &platform::native(name));
                 pinned.retain(|(f, _): &(String, String)| f != &file);
                 pinned.push((file, hash.to_lowercase()));
             }
@@ -223,19 +150,19 @@ fn sha256_of(f: &mut fs::File) -> std::io::Result<String> {
 }
 
 // The file's bytes are hashed on every start (no size/mtime shortcut: both can be set back),
-// through a handle that lets others read but not write, rename or delete the file. The handle
-// comes back to the caller, who keeps it until the process has started, so nothing can swap the
-// file between the check and the start. Tor's transports are started by Tor later; for those the
-// check is the hash alone.
-const FILE_SHARE_READ: u32 = 1;
+// through a handle that lets others read but not write, rename or delete the file (Windows), or
+// that the process is then started through (Linux, /proc/self/fd/N). The handle comes back to the
+// caller, who keeps it until the process has started, so nothing can swap the file between the
+// check and the start. Tor's transports are started by Tor later; for those the check is the
+// hash alone.
 
 fn verify_binary(paths: &Paths, pinned: &[(String, String)], file: &str) -> Result<fs::File, String> {
-    let rel = file.strip_prefix(&format!("{}\\", paths.bin)).unwrap_or(file).to_string();
+    let rel = file.strip_prefix(&format!("{}{SEP}", paths.bin)).unwrap_or(file).to_string();
     let Some((_, want)) = pinned.iter().find(|(f, _)| f == file) else {
         log!("INTEGRITY: {rel} is not listed in bin.sha256; refusing to start it");
         return Err(format!("{rel} is not listed in bin.sha256"));
     };
-    let mut f = match fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file) {
+    let mut f = match platform::open_for_check(file) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             log!("INTEGRITY: {rel} is missing; refusing to start it");
@@ -257,7 +184,7 @@ fn verify_binary(paths: &Paths, pinned: &[(String, String)], file: &str) -> Resu
 // Starts a pinned binary from the bin folder: checked, held while it starts, put in the job.
 enum SpawnError {
     Integrity(String),   // missing, unlisted or changed: never started
-    Start(String),       // checked, but Windows could not start it
+    Start(String),       // checked, but the OS could not start it
 }
 impl SpawnError {
     fn text(self) -> String { match self { SpawnError::Integrity(e) | SpawnError::Start(e) => e } }
@@ -267,8 +194,8 @@ fn spawn_pinned(exe: &str, args: &[String], cwd: &str, piped: bool) -> Result<Ch
     let a = app();
     let guard = verify_binary(&a.paths, &a.pinned, exe).map_err(SpawnError::Integrity)?;
     let out = || if piped { Stdio::piped() } else { Stdio::null() };
-    let child = Command::new(exe).args(args).current_dir(cwd)
-        .stdin(Stdio::null()).stdout(out()).stderr(out()).creation_flags(NO_WINDOW).spawn()
+    let child = platform::pinned_command(exe, &guard).args(args).current_dir(cwd)
+        .stdin(Stdio::null()).stdout(out()).stderr(out()).spawn()
         .map_err(|e| SpawnError::Start(e.to_string()))?;
     drop(guard);
     into_job(a.job, &child);
@@ -295,7 +222,7 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
         let code = match spawned {
             Err(e) => { log!("{name} could not be started: {}", e.text()); None }
             Ok(mut child) => {
-                *lock(&p.handle) = Some(child.as_raw_handle() as usize);
+                *lock(&p.handle) = Some(platform::child_token(&child));
                 *lock(&p.pid) = Some((child.id(), exe.clone()));
                 record_children();
                 {
@@ -376,7 +303,7 @@ fn kill_expected(p: &Proc) {
     let h = lock(&p.handle);
     if let Some(handle) = *h {
         { let mut i = lock(&p.info); i.expect_exit = true; i.killed = true; }
-        unsafe { TerminateProcess(handle as *mut core::ffi::c_void, 1); }
+        platform::kill_child(handle);
     }
 }
 
@@ -587,7 +514,7 @@ fn run_tests(which: &str) {
         let r = if e == "remote" {
             // The throwaway client is the pinned sing-box too: checked like every other start.
             let state = lock(&a.state).clone();
-            let sb = join(&a.paths.bin, "sing-box.exe");
+            let sb = join(&a.paths.bin, &format!("sing-box{EXE}"));
             probe::test_remote(&state, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text))
         } else {
             probe::test_exit(e, &a.ports)
@@ -676,7 +603,7 @@ fn static_file(p: &str) -> Option<(&'static str, &'static str)> {
         "/app.js" => ("app.js", "text/javascript; charset=utf-8"),
         "/style.css" => ("style.css", "text/css; charset=utf-8"),
         "/icon.svg" | "/favicon.svg" => ("icon.svg", "image/svg+xml"),
-        "/qrcode.js" => ("vendor\\qrcode.js", "text/javascript; charset=utf-8"),
+        "/qrcode.js" => (if cfg!(windows) { "vendor\\qrcode.js" } else { "vendor/qrcode.js" }, "text/javascript; charset=utf-8"),
         _ => return None,
     })
 }
@@ -1276,12 +1203,12 @@ fn handle_conn(mut s: TcpStream) {
 // Anonymous Cloudflare WARP registration: no account, no login. The same call the
 // WARP app makes on first launch: send a fresh X25519 public key, get back the WireGuard
 // peer, our tunnel addresses and the 3-byte "reserved" client id. The private key never
-// leaves this PC. The key pair comes from the pinned sing-box, the HTTPS call from curl.exe.
+// leaves this PC. The key pair comes from the pinned sing-box, the HTTPS call from curl.
 // The account token in the answer is not kept: nothing here uses it.
 fn register(paths: &Paths, pinned: &[(String, String)]) -> Result<Value, String> {
-    let sb = join(&paths.bin, "sing-box.exe");
+    let sb = join(&paths.bin, &format!("sing-box{EXE}"));
     let guard = verify_binary(paths, pinned, &sb)?;
-    let mut cmd = Command::new(&sb);
+    let mut cmd = platform::pinned_command(&sb, &guard);
     cmd.args(["generate", "wg-keypair"]);
     let k = probe::run_cmd(cmd, Duration::from_secs(15));
     drop(guard);
@@ -1326,7 +1253,10 @@ fn end_leftovers(paths: &Paths) {
     for line in text.lines() {
         let Some((pid, exe)) = line.split_once('\t') else { continue };
         let Ok(pid) = pid.trim().parse::<u32>() else { continue };
-        if exe.starts_with(&format!("{}\\", paths.bin)) { end_leftover(pid, exe.trim()); }
+        let exe = exe.trim();
+        if exe.starts_with(&format!("{}{SEP}", paths.bin)) && platform::end_leftover(pid, exe) {
+            log!("ended leftover {exe} (PID {pid}) from an earlier run");
+        }
     }
     let _ = fs::remove_file(paths.children());
 }
@@ -1343,6 +1273,7 @@ fn remove_remote_test_leftovers(paths: &Paths) {
 }
 
 fn main() {
+    platform::private_files();
     let (ports, test) = match Ports::load() {
         Ok(x) => x,
         Err(e) => { util::init_log(join(&Paths::live_data(), "server.log")); log!("test copy refused: {e}"); std::process::exit(2); }
@@ -1355,9 +1286,18 @@ fn main() {
     util::init_log(join(&paths.data, "server.log"));
 
     // Bind first: if another copy already serves the port, leave its sing-box and Tor alone.
-    let listener = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], ports.ui))) {
+    // SPHERE_VPN_BIND moves only this listener (for a gateway that can't reach loopback, such
+    // as a k3s pod on the same host); sing-box's inbounds stay on 127.0.0.1.
+    let bind = match std::env::var("SPHERE_VPN_BIND").ok().filter(|v| !v.is_empty()) {
+        None => std::net::IpAddr::from([127, 0, 0, 1]),
+        Some(v) => match v.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip,
+            Err(_) => { log!("SPHERE_VPN_BIND={v:?} is not an IP address; exiting"); std::process::exit(2); }
+        },
+    };
+    let listener = match TcpListener::bind(SocketAddr::new(bind, ports.ui)) {
         Ok(l) => l,
-        Err(e) => { log!("cannot listen on 127.0.0.1:{}: {e}; exiting", ports.ui); std::process::exit(1); }
+        Err(e) => { log!("cannot listen on {bind}:{}: {e}; exiting", ports.ui); std::process::exit(1); }
     };
     // Leftovers from a run that died without cleaning up would hold the ports.
     end_leftovers(&paths);
@@ -1390,12 +1330,14 @@ fn main() {
         _ => Map::new(),
     };
 
-    let job = make_job();
-    if job.is_none() { log!("could not make a kill-on-close job: {}; children.pids still covers leftovers", std::io::Error::last_os_error()); }
-    let helpers_dir = format!("{}\\tor\\pluggable_transports", paths.bin);
+    let job = platform::make_job().unwrap_or_else(|e| {
+        log!("could not make a kill-on-close job: {e}; children.pids still covers leftovers");
+        None
+    });
+    let helpers_dir = join(&paths.bin, &platform::native("tor/pluggable_transports/"));
     let tor_helpers: Vec<String> = pinned.iter().map(|(f, _)| f.clone()).filter(|f| f.starts_with(&helpers_dir)).collect();
     let device: String = state.get("warp").and_then(|w| w.get("id")).and_then(Value::as_str).unwrap_or("").chars().take(8).collect();
-    let (sb_exe, tor_exe) = (join(&paths.bin, "sing-box.exe"), format!("{}\\tor\\tor.exe", paths.bin));
+    let (sb_exe, tor_exe) = (join(&paths.bin, &format!("sing-box{EXE}")), join(&paths.bin, &platform::native(&format!("tor/tor{EXE}"))));
     let (sb_args, tor_args) = (vec!["run".to_string(), "-c".to_string(), paths.sing_box_json()], vec!["-f".to_string(), paths.torrc()]);
     let (sb_log, tor_log) = (join(&paths.data, "sing-box.log"), join(&paths.data, "tor.log"));
     let ui = ports.ui;
@@ -1409,7 +1351,7 @@ fn main() {
         && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
         && spawn_thread("scheduler", 256 * 1024, scheduler);
     if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
-    log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });
+    log!("sphere-vpn on http://{bind}:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });
 
     for conn in listener.incoming() {
         let Ok(mut s) = conn else { continue };
@@ -1448,10 +1390,5 @@ mod tests {
         assert_eq!(path_of(b"/a/%2e%2e/b").as_deref(), Some("/b"));
         assert_eq!(path_of(b"http://x/t/abc").as_deref(), Some("/t/abc"));
         assert_eq!(path_of(b"\\healthz").as_deref(), Some("/healthz"));
-    }
-
-    #[test]
-    fn the_job_struct_has_the_windows_size() {
-        assert_eq!(std::mem::size_of::<ExtendedLimit>(), if cfg!(target_pointer_width = "64") { 144 } else { 112 });
     }
 }

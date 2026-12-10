@@ -1,7 +1,8 @@
 // Settings, secrets and the two generated configs (sing-box.json, torrc). A port of
 // src/config.js: with the same state.json it writes the same bytes.
 //
-// Everything secret lives in %LOCALAPPDATA%\sphere-vpn\state.json, never in the repo:
+// Everything secret lives in state.json in the data folder (%LOCALAPPDATA%\sphere-vpn on
+// Windows, /var/lib/sphere/vpn on Linux), never in the repo:
 // the WARP WireGuard key, the per-profile VLESS UUIDs, the secret websocket path and
 // the sing-box controller secret.
 use std::fs;
@@ -9,6 +10,7 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use crate::platform::SEP;
 use crate::sphere_kit::write_atomic;
 use crate::util::{b64url, pretty, rand_bytes, truthy, uuid_v4};
 
@@ -66,23 +68,31 @@ impl Ports {
 }
 
 pub struct Paths {
-    pub data: String,   // %LOCALAPPDATA%\sphere-vpn (SPHERE_VPN_DATA overrides)
+    pub data: String,   // %LOCALAPPDATA%\sphere-vpn, /var/lib/sphere/vpn on Linux (SPHERE_VPN_DATA overrides)
     pub bin: String,    // <data>\bin (SPHERE_VPN_BIN overrides)
     pub root: String,   // the repo folder (public\, bin.sha256)
+    pub gateway_open: Option<String>,   // SPHERE_VPN_GATEWAY_OPEN, else <data>\gateway-open.json
 }
 
 pub fn join(a: &str, b: &str) -> String {
-    format!("{}\\{}", a.trim_end_matches('\\'), b)
+    format!("{}{SEP}{}", a.trim_end_matches(SEP), b)
+}
+
+fn native_path(v: &str) -> String {
+    let v = if cfg!(windows) { v.replace('/', "\\") } else { v.to_string() };
+    let t = v.trim_end_matches(SEP);
+    if t.is_empty() { v } else { t.to_string() }
 }
 
 fn env_path(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| v.replace('/', "\\").trim_end_matches('\\').to_string())
+    std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| native_path(&v))
 }
 
 impl Paths {
-    /// The live data folder, %LOCALAPPDATA%\sphere-vpn.
+    /// The live data folder: %LOCALAPPDATA%\sphere-vpn, or on Linux systemd's STATE_DIRECTORY,
+    /// else /var/lib/sphere/vpn.
     pub fn live_data() -> String {
-        join(&env_path("LOCALAPPDATA").unwrap_or_else(|| ".".into()), "sphere-vpn")
+        crate::platform::default_data()
     }
     /// `test`: a test copy (SPHERE_VPN_TEST_PORTS) must name its own data folder in
     /// SPHERE_VPN_DATA, or it would rewrite the live state.json, sing-box.json and torrc.
@@ -93,17 +103,20 @@ impl Paths {
         if test && data.eq_ignore_ascii_case(&live) {
             return Err("a test copy (SPHERE_VPN_TEST_PORTS) needs its own data folder in SPHERE_VPN_DATA".into());
         }
-        // The exe sits in <repo>\dist; SPHERE_VPN_ROOT overrides.
+        // The exe sits in <repo>\dist (<root>/dist on Linux too); SPHERE_VPN_ROOT overrides.
         let root = env_path("SPHERE_VPN_ROOT").unwrap_or_else(|| {
             std::env::current_exe().ok()
                 .and_then(|e| e.parent().and_then(|d| d.parent()).map(|r| r.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| ".".into())
         });
         let bin = env_path("SPHERE_VPN_BIN").unwrap_or_else(|| join(&data, "bin"));
-        Ok(Paths { bin, data, root: root.replace('/', "\\") })
+        let gateway_open = env_path("SPHERE_VPN_GATEWAY_OPEN");
+        Ok(Paths { bin, data, root: native_path(&root), gateway_open })
     }
     pub fn state(&self) -> String { join(&self.data, "state.json") }
-    pub fn gateway_open(&self) -> String { join(&self.data, "gateway-open.json") }
+    /// Read by the gateway (its `openFile`). SPHERE_VPN_GATEWAY_OPEN can put it outside the data
+    /// folder, so a gateway running as another user never needs to read the folder with state.json.
+    pub fn gateway_open(&self) -> String { self.gateway_open.clone().unwrap_or_else(|| join(&self.data, "gateway-open.json")) }
     pub fn results(&self) -> String { join(&self.data, "results.json") }
     pub fn sing_box_json(&self) -> String { join(&self.data, "sing-box.json") }
     pub fn torrc(&self) -> String { join(&self.data, "torrc") }
@@ -174,7 +187,32 @@ pub fn save_state(paths: &Paths, s: &Map<String, Value>) -> std::io::Result<()> 
     fs::create_dir_all(&paths.data)?;
     write_atomic(Path::new(&paths.state()), pretty(&Value::Object(s.clone())).as_bytes())?;
     let open = json!({ "open": [s.get("wsPath").cloned().unwrap_or(Value::Null)] });
-    write_atomic(Path::new(&paths.gateway_open()), (serde_json::to_string(&open).unwrap_or_default() + "\n").as_bytes())
+    write_shared(Path::new(&paths.gateway_open()), (serde_json::to_string(&open).unwrap_or_default() + "\n").as_bytes())
+}
+
+/// write_atomic for the one file another account (the gateway) reads. On Linux the panel's umask
+/// is 077 (state.json and the rest are its own), so this file is made 0644 before it is renamed
+/// into place: the gateway never sees it unreadable. Its folder decides who can reach it.
+fn write_shared(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+        let result = (|| {
+            let mut f = fs::File::create(&tmp)?;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&tmp); }
+        result
+    }
+    #[cfg(not(unix))]
+    { write_atomic(path, data) }
 }
 
 fn str_of<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -424,12 +462,31 @@ mod tests {
     #[test]
     fn load_state_drops_the_warp_token_and_keeps_secrets() {
         let d = dir("load");
-        let paths = Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new() };
+        let paths = Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new(), gateway_open: None };
         fs::write(paths.state(), r#"{"wsPath":"/t/keep","apiSecret":"s","warp":{"id":"a","token":"t","private_key":"k"}}"#).unwrap();
         let s = load_state(&paths).unwrap();
         assert_eq!(s["wsPath"], "/t/keep");
         assert!(s["warp"].get("token").is_none());
         assert_eq!(s["warp"]["private_key"], "k");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // state.json is the panel's alone; gateway-open.json is readable by the gateway's account.
+    #[cfg(unix)]
+    #[test]
+    fn state_is_private_and_the_gateway_file_is_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::platform::private_files();
+        let d = dir("modes");
+        let open = d.join("open").join("gateway-open.json").to_string_lossy().into_owned();
+        let paths = Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new(), gateway_open: Some(open.clone()) };
+        let s = load_state(&paths).unwrap();
+        save_state(&paths, &s).unwrap();
+        let mode = |p: &str| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&paths.state()), 0o600);
+        assert_eq!(mode(&open), 0o644);
+        let text = fs::read_to_string(&open).unwrap();
+        assert!(text.contains(s["wsPath"].as_str().unwrap()));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -444,7 +501,7 @@ mod tests {
 
     #[test]
     fn local_proxies_resolve_names_before_the_loopback_check() {
-        let paths = Paths { data: "d".into(), bin: "b".into(), root: "r".into() };
+        let paths = Paths { data: "d".into(), bin: "b".into(), root: "r".into(), gateway_open: None };
         let mut s = Map::new();
         s.insert("exit".into(), Value::from("warp"));
         let c = sing_box_config(&s, &LIVE_PORTS, &paths);

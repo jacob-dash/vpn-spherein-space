@@ -55,10 +55,12 @@ pub fn http_date() -> String {
 
 // ------------------------------------------------------------------ log ----
 // server.log is written here (no console, no wrapper redirect), so it can be capped:
-// past LOG_CAP it becomes server.log.1 and a new file starts.
+// past LOG_CAP it becomes server.log.1 and a new file starts. Under systemd (JOURNAL_STREAM is
+// set) or with SPHERE_VPN_LOG=stderr the lines go to stderr instead, and so to the journal.
 struct Logger {
     path: String,
     cap: u64,
+    stderr: bool,
 }
 static LOGGER: OnceLock<Mutex<Logger>> = OnceLock::new();
 
@@ -66,14 +68,26 @@ pub fn log_cap() -> u64 {
     std::env::var("SPHERE_VPN_LOG_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20)
 }
 
+pub fn log_to_stderr() -> bool {
+    match std::env::var("SPHERE_VPN_LOG").ok().as_deref() {
+        Some("stderr") => true,
+        Some("file") => false,
+        _ => !cfg!(windows) && std::env::var_os("JOURNAL_STREAM").is_some(),
+    }
+}
+
 pub fn init_log(path: String) {
-    let _ = LOGGER.set(Mutex::new(Logger { path, cap: log_cap() }));
+    let _ = LOGGER.set(Mutex::new(Logger { path, cap: log_cap(), stderr: log_to_stderr() }));
 }
 
 pub fn log(msg: &str) {
     let line = format!("{} {}\n", now_iso(), msg);
     let Some(l) = LOGGER.get() else { return };
     let l = l.lock().unwrap_or_else(|e| e.into_inner());
+    if l.stderr {
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        return;
+    }
     if fs::metadata(&l.path).map(|m| m.len() > l.cap).unwrap_or(false) {
         let old = format!("{}.1", l.path);
         let _ = fs::remove_file(&old);
