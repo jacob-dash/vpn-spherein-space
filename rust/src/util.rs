@@ -162,3 +162,9 @@ pub fn truthy(v: Option<&Value>) -> bool {
         Some(_) => true,
     }
 }
+
+/// Starts a named thread. The build aborts on panic, so a failed thread start (out of memory or
+/// handles) must come back as `false`, never as `std::thread::spawn`'s panic.
+pub fn spawn_thread<F: FnOnce() + Send + 'static>(name: &str, stack: usize, f: F) -> bool {
+    std::thread::Builder::new().name(name.to_string()).stack_size(stack).spawn(f).is_ok()
+}

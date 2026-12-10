@@ -13,7 +13,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveState, singBoxConfig, torrc, udpExit, vlessLink } from './config.js';
+import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, exitPlan, linksId, loadState, newWsPath, privacyRank, saveState, singBoxConfig, torrc, udpExit, vlessLink } from './config.js';
 import { testExit, testRemote } from './probe.js';
 import { isOwner } from './owners.js';
 import { identity } from './sphere-auth.mjs';
@@ -30,7 +30,12 @@ process.on('uncaughtException', (e) => log('uncaught exception (kept running):',
 process.on('unhandledRejection', (e) => log('unhandled rejection (kept running):', e?.stack || e));
 
 // ------------------------------------------------------------------ state ----
-const state = loadState();
+let state;
+try { state = loadState(); } catch (e) {
+  log(`STATE: ${e.message}. Not starting, so the keys, links and path in it are kept. Fix or restore the file, then start again.`);
+  process.exit(1);
+}
+try { fs.rmSync(path.join(DATA, 'remote-test.json'), { force: true }); } catch {}
 if (!state.warp) {
   log('registering an anonymous WARP device');
   state.warp = await register();
@@ -45,7 +50,7 @@ const saveResults = () => writeAtomic(RESULTS, JSON.stringify(results, null, 2))
 
 // ------------------------------------------------------------- processes ----
 // Leftovers from a run that died without cleaning up would hold the ports.
-await new Promise((r) => execFile('powershell.exe', ['-NoProfile', '-Command',
+await new Promise((r) => execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-Command',
   `Get-Process sing-box,tor -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '${BIN}\\*' } | Stop-Process -Force`],
 { windowsHide: true }, () => r()));
 
@@ -60,7 +65,7 @@ try {
     if (m) pinned.set(path.normalize(path.join(BIN, m[2].trim())), m[1].toLowerCase());
   }
 } catch (e) { log('INTEGRITY: cannot read bin.sha256:', e.message); }
-const verified = new Map();   // file -> "size:mtime" it was last verified at
+// Hashed on every start: a size/mtime shortcut can be fooled by setting both back.
 function binaryOk(file) {
   const key = path.normalize(file);
   const want = pinned.get(key);
@@ -68,17 +73,13 @@ function binaryOk(file) {
   if (!want) { log(`INTEGRITY: ${rel} is not listed in bin.sha256; refusing to start it`); return false; }
   let st;
   try { st = fs.statSync(key); } catch (e) { log(`INTEGRITY: ${rel} is missing; refusing to start it`); return false; }
-  const stamp = `${st.size}:${st.mtimeMs}`;
-  if (verified.get(key) === stamp) return true;
   const got = crypto.createHash('sha256').update(fs.readFileSync(key)).digest('hex');
   if (got !== want) {
     log(`INTEGRITY: ${rel} sha256 ${got} does not match bin.sha256 (${want}); REFUSING TO START IT. `
       + 'If this was a deliberate upgrade, update bin.sha256 (see README).');
-    verified.delete(key);
     return false;
   }
-  verified.set(key, stamp);
-  return true;
+  return !!st;
 }
 // Tor launches the pluggable transports itself, so check them before Tor starts.
 const torHelpers = [...pinned.keys()].filter((f) => f.startsWith(path.join(BIN, 'tor', 'pluggable_transports')));
@@ -159,7 +160,10 @@ async function runTests(which = 'all') {
   testing = (async () => {
     for (const e of list) {
       if (e === 'tor' && torProgress < 100) { results.tor = { exit: 'tor', ok: false, started: new Date().toISOString(), error: `Tor is still starting (${torProgress}%)` }; continue; }
-      results[e] = e === 'remote' ? await testRemote(state) : await testExit(e);
+      results[e] = e !== 'remote' ? await testExit(e)
+        // The throwaway client is the pinned sing-box too: checked like every other start.
+        : binaryOk(path.join(BIN, 'sing-box.exe')) ? await testRemote(state)
+          : { exit: 'remote', ok: false, started: new Date().toISOString(), error: 'sing-box failed its integrity check' };
       log(`test ${e}: ${results[e].ok ? `${results[e].grade} ${results[e].mbps ?? '-'} Mbps ${results[e].latencyMs ?? '-'} ms ${results[e].country ?? ''}` : results[e].error}`);
     }
     saveResults();
@@ -204,9 +208,10 @@ const sameSecret = (a, b) => {
   const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 };
-// Replacing every link locks all devices out until they import again: only a session
-// made with the security key (or the PC's enrolment link) may do it.
-const strong = (who) => who.amr.includes('hwk') || who.amr.includes('enroll');
+// The page, the links and every change need a security-key session (the gateway asks for one
+// too, but that is a line in a shared config). Weaker sessions (API keys) may read the status only.
+const strong = (who) => Array.isArray(who.amr) && who.amr.includes('hwk');
+const NEED_KEY = { error: 'Sign in with your security key.' };
 
 // ------------------------------------------------------------------- http ----
 const SECURITY = {
@@ -225,10 +230,57 @@ function send(res, code, body, type = 'application/json; charset=utf-8') {
   res.writeHead(code, { ...SECURITY, 'content-type': type });
   res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 }
+// null: answer 400 (or 413 when `tooLarge` is set on the result).
 async function readJson(req) {
   let raw = '';
-  for await (const c of req) { raw += c; if (raw.length > 10_000) throw new Error('too large'); }
-  return raw ? JSON.parse(raw) : {};
+  for await (const c of req) { raw += c; if (raw.length > 10_000) return { tooLarge: true }; }
+  if (!raw) return {};
+  try { const v = JSON.parse(raw); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { return null; }
+}
+
+const profileList = (withLinks) => PROFILES.map((p) => (withLinks ? { ...p, link: vlessLink(state, p) } : { ...p }));
+let mutating = Promise.resolve();
+const oneAtATime = (fn) => { const run = mutating.then(fn, fn); mutating = run.catch(() => {}); return run; };
+
+async function closeLessPrivate(exit) {
+  try {
+    const c = await api('GET', '/connections');
+    for (const x of c.connections || []) {
+      const chains = x.chains || [];
+      const viaDefault = chains.includes('exit') || chains.includes('udp-exit');
+      if (viaDefault && EXITS.includes(chains[0]) && privacyRank(chains[0]) < privacyRank(exit) && /^[\w-]+$/.test(x.id || '')) {
+        await api('DELETE', `/connections/${x.id}`).catch(() => {});
+      }
+    }
+  } catch {}
+}
+
+async function setExit(exit) {
+  const now = async (sel, fallback) => { try { return (await api('GET', `/proxies/${sel}`)).now || fallback; } catch { return fallback; } };
+  const oldExit = await now('exit', state.exit), oldUdp = await now('udp-exit', udpExit(state.exit));
+  const plan = exitPlan(exit, oldExit, oldUdp);
+  const undo = async (done) => { for (const [sel, , old] of [...done].reverse()) await api('PUT', `/proxies/${sel}`, { name: old }).catch((e) => log(`could not put ${sel} back: ${e.message}`)); };
+  for (let i = 0; i < plan.length; i++) {
+    try { await api('PUT', `/proxies/${plan[i][0]}`, { name: plan[i][1] }); } catch (e) { await undo(plan.slice(0, i)); throw e; }
+  }
+  const next = { ...state, exit };
+  try { saveState(next); } catch (e) { await undo(plan); throw e; }
+  state = next;
+  if (privacyRank(exit) > privacyRank(oldExit)) await closeLessPrivate(exit);
+}
+
+function rotateLinks() {
+  const old = state;
+  const next = { ...state, users: { ...state.users }, wsPath: newWsPath() };
+  for (const pr of PROFILES) next.users[pr.name] = crypto.randomUUID();
+  saveState(next);
+  try { writeAtomic(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(next), null, 2)); } catch (e) {
+    try { saveState(old); } catch (e2) { log('ROTATE: could not put state.json back either:', e2.message); }
+    throw e;
+  }
+  state = next;
+  const sb = procs['sing-box'];
+  if (sb.child) { sb.expectExit = true; sb.child.kill(); }   // the supervisor starts it again with the new users
 }
 
 function health() {
@@ -250,7 +302,8 @@ async function snapshot() {
     testing: !!testing,
     results,
     traffic: await traffic(),
-    profiles: PROFILES.map((p) => ({ ...p, link: vlessLink(state, p) })),
+    profiles: profileList(false),   // links only from /api/links
+    linksId: linksId(state),
     local: { http: `127.0.0.1:${PORTS.local}`, socks: `127.0.0.1:${PORTS.local}`, warp: `127.0.0.1:${PORTS.warp}`, tor: `127.0.0.1:${PORTS.tor}` },
     torOverWarp: state.torOverWarp,
     warpDevice: { registered: state.warp.registered, endpoint: state.warp.endpoint },
@@ -268,22 +321,23 @@ const server = http.createServer(async (req, res) => {
     if (p === '/healthz') return send(res, 200, health());
     const who = signedIn(req);
     if (!who) return send(res, 401, { error: 'Sign in at https://auth.spherein.space first.' });
+    if (p === '/api/state' && req.method === 'GET') return send(res, 200, await snapshot());
+    if (!strong(who)) return send(res, 403, NEED_KEY);
+    if (p === '/api/links' && req.method === 'GET') return send(res, 200, { profiles: profileList(true), linksId: linksId(state) });
     if (req.method === 'GET' && FILES[p]) {
       const [file, type] = FILES[p];
       return send(res, 200, fs.readFileSync(path.join(PUBLIC, file)), type);
     }
-    if (p === '/api/state' && req.method === 'GET') return send(res, 200, await snapshot());
     if (req.method !== 'POST') return send(res, 404, { error: 'Not found' });
     // Cross-site form posts can't set this; the page always does.
     if (req.headers['content-type'] !== 'application/json') return send(res, 415, { error: 'JSON only' });
     const origin = req.headers.origin;
     if (origin && origin !== `https://${HOST}`) return send(res, 403, { error: 'Bad origin' });
     const body = await readJson(req);
+    if (!body || body.tooLarge) return send(res, body ? 413 : 400, { error: body ? 'Too large' : 'Bad request' });
     if (p === '/api/exit') {
       if (!EXITS.includes(body.exit)) return send(res, 400, { error: 'Unknown exit' });
-      await api('PUT', '/proxies/exit', { name: body.exit });
-      await api('PUT', '/proxies/udp-exit', { name: udpExit(body.exit) });
-      state.exit = body.exit; saveState(state);
+      await oneAtATime(() => setExit(body.exit));
       log(`${who.login} set the default exit to ${body.exit}`);
       return send(res, 200, { ok: true });
     }
@@ -293,24 +347,20 @@ const server = http.createServer(async (req, res) => {
       runTests(which).catch((e) => log('tests failed', e.message));
       return send(res, 202, { ok: true });
     }
-    if (p === '/api/tor/newnym') { await newTorIdentity(); log(`${who.login} asked Tor for new circuits`); return send(res, 200, { ok: true }); }
+    if (p === '/api/tor/newnym') {
+      if (!procs.tor.child || torProgress < 100) return send(res, 503, { error: 'Tor is not running yet' });
+      await newTorIdentity(); log(`${who.login} asked Tor for new circuits`); return send(res, 200, { ok: true }); }
     if (p === '/api/rotate') {
-      if (!strong(who)) return send(res, 403, { error: 'Sign in with your security key to replace the links.' });
       // New UUIDs for every profile and a new websocket path: every device must import
       // its link again. The gateway picks the new path up from gateway-open.json.
-      for (const pr of PROFILES) state.users[pr.name] = crypto.randomUUID();
-      state.wsPath = newWsPath();
-      saveState(state);
-      writeAtomic(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
-      const sb = procs['sing-box'];
-      if (sb.child) { sb.expectExit = true; sb.child.kill(); }   // the supervisor starts it again with the new users
+      await oneAtATime(() => rotateLinks());
       log(`${who.login} rotated the connection links`);
       return send(res, 200, { ok: true });
     }
     return send(res, 404, { error: 'Not found' });
   } catch (e) {
-    log('request failed', p, e.message);
-    if (!res.headersSent) send(res, 500, { error: e.message });
+    log('request failed', req.method, p, e.message);   // the details stay in the log
+    if (!res.headersSent) send(res, 500, { error: 'The request failed; the details are in server.log.' });
   }
 });
 
@@ -360,15 +410,17 @@ server.on('upgrade', (req, socket, head) => {
     stage = 'done';
   };
   const idle = setTimeout(() => { if (stage === 'pending') { up.destroy(); socket.destroy(); } }, PROVE_MS);
-  // Watch what sing-box sends: the 101 answer's headers, then (proof) anything after them.
+  // Watch what sing-box sends: a 101 answer's headers, then (proof) anything after them. Any
+  // other answer is passed on but proves nothing; the PROVE_MS timer still ends it.
   // A second 'data' listener next to the pipe sees the same chunks and takes nothing away.
   let seen = Buffer.alloc(0);
   const watch = (chunk) => {
     seen = Buffer.concat([seen, chunk]);
     const end = seen.indexOf('\r\n\r\n');
     if (end >= 0 ? seen.length > end + 4 : seen.length > 16_384) {
+      const switching = end >= 0 && /^HTTP\/1\.\d 101(?: |\r)/.test(seen.subarray(0, end + 2).toString('latin1'));
       up.off('data', watch); seen = null;
-      if (end >= 0) prove(); else { up.destroy(); socket.destroy(); }
+      if (switching) prove(); else if (end < 0) { up.destroy(); socket.destroy(); }
     }
   };
   const up = net.connect(PORTS.vless, '127.0.0.1', () => {
@@ -380,6 +432,8 @@ server.on('upgrade', (req, socket, head) => {
     up.on('data', watch);
   });
   up.setNoDelay(true); socket.setNoDelay(true);
+  // A proven tunnel with no bytes either way for 30 minutes is closed.
+  socket.setTimeout(30 * 60_000, () => { if (stage === 'proven') { up.destroy(); socket.destroy(); } });
   up.on('error', () => socket.destroy());
   socket.on('error', () => up.destroy());
   socket.on('close', () => { release(); up.destroy(); });

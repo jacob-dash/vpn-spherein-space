@@ -20,7 +20,7 @@ export async function register() {
   if (!c?.peers?.[0]?.public_key) throw new Error('WARP registration returned no peer');
   const reserved = [...Buffer.from(c.client_id || '', 'base64')].slice(0, 3);
   return {
-    id: j.id, token: j.token, private_key: priv, peer_public_key: c.peers[0].public_key,
+    id: j.id, private_key: priv,   // the account token is not kept: nothing uses it peer_public_key: c.peers[0].public_key,
     endpoint: c.peers[0].endpoint?.host || 'engage.cloudflareclient.com:2408',
     v4: c.interface?.addresses?.v4, v6: c.interface?.addresses?.v6, reserved, registered: new Date().toISOString(),
   };

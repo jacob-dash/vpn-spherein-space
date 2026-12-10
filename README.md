@@ -35,13 +35,22 @@ through WARP instead (on the *Default exit* profile it is sent to Tor, and so fa
 while Tor is the default), and the *Tor* profile refuses UDP outright, since Tor can't
 carry it.
 
+The proxies for this PC (`127.0.0.1:2080-2083`) never reach this PC's own loopback, neither by
+a typed address nor by a name that resolves to one: names are resolved over DoH through WARP
+and checked again (the Tor-only proxy hands names to Tor unresolved).
+
 ## Security model
 
 - The control page and `/api` only answer requests the gateway signed for a signed-in
   owner (`X-Sphere-Auth`). Guest links are refused, and the `Host` header is never trusted,
   so nothing local can skip the sign-in by talking to `127.0.0.1:8850` directly.
-- **Replace links** needs a session made with the security key. It issues new UUIDs *and*
-  a new websocket path.
+- The page, the connection links (`/api/links`) and every change need a session made with the
+  security key (`hwk`), checked here as well as at the gateway. Any other owner session, such
+  as an api.spherein.space key, may only read `/api/state`, which never contains the links.
+  The page fetches the links only when it needs them (`linksId` in the status says when they
+  changed) and stops polling while its tab is hidden.
+- **Replace links** issues new UUIDs *and* a new websocket path.
+- Errors are answered with a fixed message; the details go to `server.log`.
 - The websocket path lives only in `%LOCALAPPDATA%\sphere-vpn\`. The gateway reads it from
   `gateway-open.json` (its `openFile` setting), never from a repo.
 
@@ -62,7 +71,7 @@ the home connection's **upload**, since everything a remote device downloads lea
 the house upstream.
 
 Each link carries its own UUID, and that UUID is what lets a device in. The websocket path
-only keeps scanners out. **Replace all links…** issues new UUIDs.
+only keeps scanners out. **Replace links** issues new UUIDs.
 
 ## Running it
 
@@ -70,31 +79,45 @@ only keeps scanners out. **Replace all links…** issues new UUIDs.
 | --- | --- |
 | Service | scheduled task **SphereVPN** (`scripts/install-task.ps1`) runs `dist\sphere-vpn.exe`, the Rust port of `src/server.js` in `rust/` (about 2 MB of memory instead of Node's 59 MB). It starts and restarts sing-box and Tor itself. Build: `cargo build --release --manifest-path rust\Cargo.toml`, then copy `rust\target\release\sphere-vpn.exe` to `dist\`. The Node panel still works: `install-task.ps1 -Node` (hidden via `scripts/sphere-vpn-hidden.vbs`). A change to `src/` must be made in `rust/src/` too |
 | Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key). Pinned in `bin.sha256`, see below |
-| Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, ingress backups |
+| Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, `children.pids`. A `state.json` that exists but can't be read or parsed is never replaced: the panel logs a `STATE:` line and exits (the task retries every minute), so a damaged file can't silently hand out new links |
 | Gateway | `vpn.spherein.space` in sphere-auth's `sphere.config.json`: `enforce`, `"openFile": "%LOCALAPPDATA%\\sphere-vpn\\gateway-open.json"` (written by this service on every save) |
 | Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- vpn.spherein.space` there adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse (`--dry-run` only looks); `node scripts/tunnel-add.mjs remove vpn.spherein.space` undoes it. Credentials come from Nova's config.json or the `CLOUDFLARE_*` variables |
 | Status | `GET /healthz` (no sign-in needed locally; JSON with process and exit health) |
+| Test copy | `SPHERE_VPN_TEST_PORTS` (nine ports, none of the live ones) **and** `SPHERE_VPN_DATA` (its own folder) are both required, else it exits with code 2. `SPHERE_VPN_BIN` may point at the live `bin` folder (only read and run), `SPHERE_VPN_ROOT` at this repo. It never touches the live panel's files or processes |
 
-Restart: stop the process listening on 127.0.0.1:8850 together with its children, wait for the
-task to finish, then start the task (`schtasks /End` alone leaves it running, and
+Restart: stop the process listening on 127.0.0.1:8850 (its sing-box and Tor are in a
+kill-on-close job and end with it), wait for the task to finish, then start the task (`schtasks /End` alone leaves it running, and
 `schtasks /Run` straight after a kill is dropped). A restart also restarts sing-box and Tor,
 so connected devices drop for a few seconds.
 
 Logs are capped: `server.log` becomes `server.log.1` past 1 MB; `sing-box.log` and `tor.log`
 are moved to `.1` past 2 MB, when their process starts and every 30 minutes while it runs.
-The page's own files are served with an ETag and `Cache-Control: private, no-cache`, so a
-signed-in browser gets a 304 for them; `/api` answers stay `no-store`.
+The Rust panel serves the page's own files with an ETag and `Cache-Control: private, no-cache`,
+so a signed-in browser gets a 304 for them; `/api` answers stay `no-store`.
 
-Bad requests are answered 400 and logged; uncaught errors are logged and the server keeps
-running. The tunnel takes at most 64 connections at once and drops one where sing-box or
-the device has sent nothing 10 s after the upgrade. A crashed sing-box or Tor restarts
-with a backoff that resets after a minute of uptime.
+A request's headers and body must arrive within 30 s in all (else 408); past 512 open
+connections new ones get a 503. The tunnel counts a connection once sing-box has answered
+101 and then sent data (which takes a valid UUID); any other answer is passed on but never
+counted. At most 64 counted tunnels and 128 pending ones (16 per visitor address); a pending
+one is dropped 10 s after the upgrade, a counted one after 30 minutes with no bytes either way.
+A crashed sing-box or Tor restarts with a backoff that resets after a minute of uptime. sing-box,
+Tor and the remote-test client run in a kill-on-close job, so they end with the panel however it
+ends; `children.pids` lets the next start end any that survived anyway (by PID and exe path).
+
+Switching the default exit changes the two selectors in a safe order (UDP first when moving to
+Tor, TCP first when leaving it) and undoes the first if the second fails. A switch to a more
+private exit closes the connections still leaving through a less private one.
 
 ## Binary integrity
 
 `bin.sha256` lists the SHA-256 of every binary under `%LOCALAPPDATA%\sphere-vpn\bin` that
 runs (sing-box, tor, and the lyrebird and conjure-client transports Tor can launch), by
-path relative to that folder. Before starting sing-box or Tor the server hashes them. On a
+path relative to that folder. Before every start of sing-box or Tor (and the remote-test client)
+the server hashes the file through a handle that lets nobody write, rename or delete it, and
+keeps that handle until the process has started, so the checked file is the one that runs. Tor
+starts its transports itself later, so for those the check is the hash alone. This guards against
+a swapped, half-copied or accidentally replaced binary; it is not a defence against someone who
+can already write to this account's files. On a
 mismatch, a missing file or a missing entry it logs a line starting `INTEGRITY:` to
 `server.log`, does not start that process (`/healthz` turns not-ok, the page's process
 list shows it as blocked) and checks again every 5 minutes.

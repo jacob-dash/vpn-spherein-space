@@ -41,11 +41,13 @@ pub fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-// Replacing every link locks all devices out until they import again: only a session
-// made with the security key (or the PC's enrolment link) may do it.
+// The page, the connection links and every change need a session made with the security key.
+// The gateway asks for one too (requireAmr), but that is a line in a shared config file; this
+// check keeps the links safe if it is ever dropped. Anything weaker (an API key's `api`, a
+// device code) may only read the status, without links.
 pub fn strong(who: &Map<String, Value>) -> bool {
     who.get("amr").and_then(Value::as_array)
-        .map(|a| a.iter().any(|x| matches!(x.as_str(), Some("hwk") | Some("enroll"))))
+        .map(|a| a.iter().any(|x| x.as_str() == Some("hwk")))
         .unwrap_or(false)
 }
 
@@ -94,6 +96,17 @@ mod tests {
         std::env::remove_var("SPHERE_OWNER_IDS");
         std::env::remove_var("SPHERE_AUTH_PUBLIC_KEY_FILE");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_security_key_session_is_strong() {
+        let m = |v: Value| v.as_object().unwrap().clone();
+        assert!(strong(&m(json!({"amr": ["hwk"]}))));
+        assert!(strong(&m(json!({"amr": ["github", "hwk"]}))));
+        assert!(!strong(&m(json!({"amr": ["enroll"]}))));
+        assert!(!strong(&m(json!({"amr": ["api"]}))));
+        assert!(!strong(&m(json!({"amr": "hwk"}))));
+        assert!(!strong(&m(json!({}))));
     }
 
     #[test]

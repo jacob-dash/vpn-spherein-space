@@ -10,13 +10,14 @@
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{join, Paths, Ports, HOST};
-use crate::util::{js_num, now_iso};
+use crate::config::{Paths, Ports, HOST};
+use crate::sphere_kit::write_atomic;
+use crate::util::{js_num, now_iso, spawn_thread};
 
 pub const NO_WINDOW: u32 = 0x0800_0000;
 const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
@@ -29,16 +30,33 @@ pub struct Ran {
 
 // Runs a program hidden, with a hard time limit; stdout and stderr are collected.
 pub fn run(exe: &str, args: &[String], limit: Duration) -> Ran {
-    let child = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .creation_flags(NO_WINDOW).spawn();
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    run_cmd(cmd, limit)
+}
+
+pub fn run_cmd(mut cmd: Command, limit: Duration) -> Ran {
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(NO_WINDOW).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return Ran { ok: false, out: String::new(), err: e.to_string() },
     };
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
-    let t1 = std::thread::spawn(move || { let mut b = Vec::new(); let _ = (&mut so).take(1 << 20).read_to_end(&mut b); b });
-    let t2 = std::thread::spawn(move || { let mut b = Vec::new(); let _ = (&mut se).take(1 << 20).read_to_end(&mut b); b });
+    let fail = |child: &mut std::process::Child, e: &str| {
+        let _ = child.kill();
+        let _ = child.wait();
+        Ran { ok: false, out: String::new(), err: e.to_string() }
+    };
+    let (Some(so), Some(se)) = (child.stdout.take(), child.stderr.take()) else { return fail(&mut child, "no output pipes") };
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let drain = |mut r: Box<dyn Read + Send>, tx: std::sync::mpsc::Sender<Vec<u8>>| move || {
+        let mut b = Vec::new();
+        let _ = (&mut r).take(1 << 20).read_to_end(&mut b);
+        let _ = tx.send(b);
+    };
+    if !spawn_thread("probe-out", 64 * 1024, drain(Box::new(so), tx1)) || !spawn_thread("probe-err", 64 * 1024, drain(Box::new(se), tx2)) {
+        return fail(&mut child, "could not start a reader thread");
+    }
     let until = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
@@ -48,8 +66,8 @@ pub fn run(exe: &str, args: &[String], limit: Duration) -> Ran {
             Err(_) => break None,
         }
     };
-    let out = String::from_utf8_lossy(&t1.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&t2.join().unwrap_or_default()).into_owned();
+    let out = String::from_utf8_lossy(&rx1.recv().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&rx2.recv().unwrap_or_default()).into_owned();
     let ok = status.map(|s| s.success()).unwrap_or(false);
     let err = if ok { String::new() } else {
         let last = stderr.trim().split('\n').last().unwrap_or("").to_string();
@@ -163,11 +181,13 @@ fn listening(port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(2)).is_ok()
 }
 
-pub fn test_remote(state: &Map<String, Value>, paths: &Paths) -> Value {
+/// `spawn` starts the pinned sing-box with these arguments (checked against bin.sha256 and
+/// put in the panel's job, so it can't outlive the panel).
+pub fn test_remote(state: &Map<String, Value>, paths: &Paths, spawn: &dyn Fn(&[String]) -> Result<Child, String>) -> Value {
     let started = now_iso();
     let fail = |e: String| json!({ "exit": "remote", "ok": false, "started": started, "error": e });
     let port = match free_port() { Ok(p) => p, Err(e) => return fail(e.to_string()) };
-    let cfg_path = join(&paths.data, "remote-test.json");
+    let cfg_path = paths.remote_test();
     let cfg = json!({
         "log": { "level": "error" },
         "inbounds": [{ "type": "socks", "listen": "127.0.0.1", "listen_port": port }],
@@ -175,14 +195,14 @@ pub fn test_remote(state: &Map<String, Value>, paths: &Paths) -> Value {
             "tls": { "enabled": true, "server_name": HOST, "alpn": ["http/1.1"], "utls": { "enabled": true, "fingerprint": "chrome" } },
             "transport": { "type": "ws", "path": state.get("wsPath").cloned().unwrap_or(Value::Null), "headers": { "Host": HOST }, "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } }],
     });
-    if let Err(e) = std::fs::write(&cfg_path, serde_json::to_string(&cfg).unwrap_or_default()) {
+    // It holds a UUID and the secret path: written whole, and removed again in every case
+    // (and at the next start, if the panel died in between).
+    if let Err(e) = write_atomic(std::path::Path::new(&cfg_path), serde_json::to_string(&cfg).unwrap_or_default().as_bytes()) {
         return fail(e.to_string());
     }
-    let child = Command::new(join(&paths.bin, "sing-box.exe")).args(["run", "-c", &cfg_path])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn();
-    let mut child = match child {
+    let mut child = match spawn(&["run".to_string(), "-c".to_string(), cfg_path.clone()]) {
         Ok(c) => c,
-        Err(e) => { let _ = std::fs::remove_file(&cfg_path); return fail(e.to_string()); }
+        Err(e) => { let _ = std::fs::remove_file(&cfg_path); return fail(e); }
     };
     // Wait until the throwaway client listens (a fixed 1.5 s was sometimes too short).
     let until = Instant::now() + Duration::from_secs(10);
