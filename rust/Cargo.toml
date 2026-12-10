@@ -11,6 +11,7 @@ repository = "https://github.com/jacob-dash/vpn-spherein-space"
 ring = "0.17"
 base64 = "0.22"
 # preserve_order: state.json, results.json and sing-box.json keep the key order the Node panel wrote.
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]

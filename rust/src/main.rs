@@ -16,6 +16,7 @@ mod config;
 mod owners;
 mod probe;
 mod sphere_auth;
+mod sphere_kit;
 mod util;
 
 use std::collections::HashMap;
@@ -390,8 +391,13 @@ fn run_tests(which: &str) {
             continue;
         }
         let r = if e == "remote" {
-            let state = lock(&a.state).clone();
-            probe::test_remote(&state, &a.paths)
+            // The throwaway client is the pinned sing-box too: checked like every other start.
+            if !binary_ok(&a.paths, &a.pinned, &a.verified, &join(&a.paths.bin, "sing-box.exe")) {
+                json!({ "exit": "remote", "ok": false, "started": now_iso(), "error": "sing-box failed its integrity check" })
+            } else {
+                let state = lock(&a.state).clone();
+                probe::test_remote(&state, &a.paths)
+            }
         } else {
             probe::test_exit(e, &a.ports)
         };
@@ -408,7 +414,7 @@ fn run_tests(which: &str) {
         lock(&a.results).insert(e.to_string(), r);
     }
     let text = pretty(&Value::Object(lock(&a.results).clone()));
-    let _ = fs::write(a.paths.results(), text);
+    let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.results()), text.as_bytes());
     a.testing.store(false, Ordering::SeqCst);
 }
 
@@ -840,7 +846,7 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
                 }
                 st.insert("wsPath".into(), Value::from(config::new_ws_path()));
                 config::save_state(&a.paths, &st).map_err(|e| e.to_string())?;
-                fs::write(a.paths.sing_box_json(), pretty(&config::sing_box_config(&st, &a.ports, &a.paths))).map_err(|e| e.to_string())?;
+                sphere_kit::write_atomic(std::path::Path::new(&a.paths.sing_box_json()), pretty(&config::sing_box_config(&st, &a.ports, &a.paths)).as_bytes()).map_err(|e| e.to_string())?;
             }
             kill_expected(&a.procs[0]);   // the supervisor starts it again with the new users
             log!("{login} rotated the connection links");
@@ -1059,8 +1065,8 @@ fn main() {
         }
     }
     let written = config::save_state(&paths, &state)
-        .and_then(|_| fs::write(paths.sing_box_json(), pretty(&config::sing_box_config(&state, &ports, &paths))))
-        .and_then(|_| fs::write(paths.torrc(), config::torrc(&state, &ports, &paths)));
+        .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.sing_box_json()), pretty(&config::sing_box_config(&state, &ports, &paths)).as_bytes()))
+        .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.torrc()), config::torrc(&state, &ports, &paths).as_bytes()));
     if let Err(e) = written { log!("cannot write the settings in {}: {e}; exiting", paths.data); std::process::exit(1); }
     let results = match fs::read_to_string(paths.results()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         Some(Value::Object(m)) => m,

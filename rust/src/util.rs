@@ -135,12 +135,6 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-// ---------------------------------------------------------------- files ----
-pub fn write_atomic(file: &str, text: &str) -> std::io::Result<()> {
-    let tmp = format!("{file}.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, file)
-}
 
 // JSON.stringify(v, null, 2)
 pub fn pretty(v: &Value) -> String {

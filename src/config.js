@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeAtomic } from './sphere-kit.mjs';
 
 export const DATA = path.join(process.env.LOCALAPPDATA || '.', 'sphere-vpn');
 export const BIN = path.join(DATA, 'bin');
@@ -42,12 +43,6 @@ export function loadState() {
   s.exit = EXITS.includes(s.exit) ? s.exit : 'warp';
   s.torOverWarp ??= true;
   return s;
-}
-
-function writeAtomic(file, text) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, text, { mode: 0o600 });
-  fs.renameSync(tmp, file);
 }
 
 // The gateway lets the websocket path through without a portal session. It reads the
@@ -132,6 +127,10 @@ export function singBoxConfig(s) {
         // everything else is resolved here and checked again, so a public name that
         // points at 127.0.0.1 or 192.168.x.x can't get through.
         ...LOCAL_ONLY,
+        // The proxies for this PC (2080-2083) have no password; they never carry a connection
+        // back to this PC's own loopback, so a request can't loop through sing-box into itself.
+        { inbound: ['local', 'local-warp', 'local-tor', 'local-direct'], ip_cidr: ['127.0.0.0/8', '::1/128', '::ffff:127.0.0.0/104', '0.0.0.0/32', '::/128'],
+          domain: ['localhost'], domain_suffix: ['.localhost'], action: 'reject' },
         // sing-box routes a UDP association on its first packet only; later datagrams in
         // the same association may name any address. Through Direct that would let a
         // device reach 127.0.0.1 or the LAN, so remote UDP never takes Direct: it goes
