@@ -17,6 +17,7 @@ import { BIN, DATA, EXITS, HOST, PORTS, PROFILES, loadState, newWsPath, saveStat
 import { testExit, testRemote } from './probe.js';
 import { isOwner } from './owners.js';
 import { identity } from './sphere-auth.mjs';
+import { writeAtomic } from './sphere-kit.mjs';
 import { register } from './warp.js';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -35,12 +36,12 @@ if (!state.warp) {
   state.warp = await register();
 }
 saveState(state);
-fs.writeFileSync(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
-fs.writeFileSync(path.join(DATA, 'torrc'), torrc(state));
+writeAtomic(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
+writeAtomic(path.join(DATA, 'torrc'), torrc(state));
 const RESULTS = path.join(DATA, 'results.json');
 let results = {};
 try { results = JSON.parse(fs.readFileSync(RESULTS, 'utf8')); } catch {}
-const saveResults = () => fs.writeFileSync(RESULTS, JSON.stringify(results, null, 2));
+const saveResults = () => writeAtomic(RESULTS, JSON.stringify(results, null, 2));
 
 // ------------------------------------------------------------- processes ----
 // Leftovers from a run that died without cleaning up would hold the ports.
@@ -300,7 +301,7 @@ const server = http.createServer(async (req, res) => {
       for (const pr of PROFILES) state.users[pr.name] = crypto.randomUUID();
       state.wsPath = newWsPath();
       saveState(state);
-      fs.writeFileSync(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
+      writeAtomic(path.join(DATA, 'sing-box.json'), JSON.stringify(singBoxConfig(state), null, 2));
       const sb = procs['sing-box'];
       if (sb.child) { sb.expectExit = true; sb.child.kill(); }   // the supervisor starts it again with the new users
       log(`${who.login} rotated the connection links`);

@@ -5,10 +5,12 @@
 // the WARP WireGuard key, the per-profile VLESS UUIDs, the secret websocket path and
 // the sing-box controller secret.
 use std::fs;
+use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
-use crate::util::{b64url, pretty, rand_bytes, truthy, uuid_v4, write_atomic};
+use crate::sphere_kit::write_atomic;
+use crate::util::{b64url, pretty, rand_bytes, truthy, uuid_v4};
 
 pub const HOST: &str = "vpn.spherein.space";
 pub const EXITS: [&str; 3] = ["warp", "tor", "direct"];
@@ -120,9 +122,9 @@ pub fn load_state(paths: &Paths) -> Map<String, Value> {
 // path from gateway-open.json (its site entry's `openFile`), so the path never sits in its repo.
 pub fn save_state(paths: &Paths, s: &Map<String, Value>) -> std::io::Result<()> {
     fs::create_dir_all(&paths.data)?;
-    write_atomic(&paths.state(), &pretty(&Value::Object(s.clone())))?;
+    write_atomic(Path::new(&paths.state()), pretty(&Value::Object(s.clone())).as_bytes())?;
     let open = json!({ "open": [s.get("wsPath").cloned().unwrap_or(Value::Null)] });
-    write_atomic(&paths.gateway_open(), &(serde_json::to_string(&open).unwrap_or_default() + "\n"))
+    write_atomic(Path::new(&paths.gateway_open()), (serde_json::to_string(&open).unwrap_or_default() + "\n").as_bytes())
 }
 
 fn str_of<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -167,6 +169,9 @@ pub fn vless_link(s: &Map<String, Value>, profile: &Profile) -> String {
 // "this network", multicast and broadcast. ::ffff:0:0/96 (IPv4-mapped IPv6, e.g.
 // ::ffff:127.0.0.1) is refused whole: an IPv4 range never matches its mapped form, and
 // whether ip_is_private unmaps first is not something to rely on.
+/// The inbounds for programs on this PC (`127.0.0.1:2080-2083`).
+const LOCAL_INBOUNDS: [&str; 4] = ["local", "local-warp", "local-tor", "local-direct"];
+
 fn local_only() -> Vec<Value> {
     vec![
         json!({ "inbound": ["remote"], "ip_is_private": true, "action": "reject" }),
@@ -204,6 +209,12 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // everything else is resolved here and checked again, so a public name that
     // points at 127.0.0.1 or 192.168.x.x can't get through.
     rules.extend(local_only());
+    // The proxies for this PC (2080-2083) have no password: any program here, or a web page
+    // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
+    // connection back to this PC's own loopback, so a request can't loop through sing-box into
+    // itself (or into another local service) over Direct. Nothing needs a proxy to reach localhost.
+    rules.push(json!({ "inbound": LOCAL_INBOUNDS, "ip_cidr": ["127.0.0.0/8", "::1/128", "::ffff:127.0.0.0/104", "0.0.0.0/32", "::/128"],
+        "domain": ["localhost"], "domain_suffix": [".localhost"], "action": "reject" }));
     // sing-box routes a UDP association on its first packet only; later datagrams in
     // the same association may name any address. Through Direct that would let a
     // device reach 127.0.0.1 or the LAN, so remote UDP never takes Direct: it goes
