@@ -1,5 +1,5 @@
 // Quality checks for each exit, run through that exit's own loopback SOCKS port with
-// Windows' curl.exe (a port of src/probe.js):
+// curl (Windows' own curl.exe, the system curl on Linux; a port of src/probe.js):
 //   identity   https://www.cloudflare.com/cdn-cgi/trace  -> exit IP, country, warp=on/off
 //   tor        https://check.torproject.org/api/ip       -> IsTor (Tor exit only)
 //   latency    median total time of three small HTTPS requests
@@ -9,17 +9,16 @@
 // Default-exit profile and asks for the trace page through it.
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
 use crate::config::{Paths, Ports, HOST};
+use crate::platform::{self, NULL_DEVICE};
 use crate::sphere_kit::write_atomic;
 use crate::util::{js_num, now_iso, spawn_thread};
 
-pub const NO_WINDOW: u32 = 0x0800_0000;
 const TRACE: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
 pub struct Ran {
@@ -28,7 +27,8 @@ pub struct Ran {
     pub err: String,
 }
 
-// Runs a program hidden, with a hard time limit; stdout and stderr are collected.
+// Runs a program hidden (and tied to the panel's life on Linux), with a hard time limit;
+// stdout and stderr are collected.
 pub fn run(exe: &str, args: &[String], limit: Duration) -> Ran {
     let mut cmd = Command::new(exe);
     cmd.args(args);
@@ -36,7 +36,8 @@ pub fn run(exe: &str, args: &[String], limit: Duration) -> Ran {
 }
 
 pub fn run_cmd(mut cmd: Command, limit: Duration) -> Ran {
-    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(NO_WINDOW).spawn();
+    platform::prepare(&mut cmd);
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => return Ran { ok: false, out: String::new(), err: e.to_string() },
@@ -78,7 +79,7 @@ pub fn run_cmd(mut cmd: Command, limit: Duration) -> Ran {
 }
 
 fn curl_exe() -> String {
-    format!("{}\\System32\\curl.exe", std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()))
+    platform::curl_exe()
 }
 
 pub fn curl(args: &[&str], timeout_sec: u64) -> Ran {
@@ -141,7 +142,7 @@ pub fn test_exit(exit: &str, ports: &Ports) -> Value {
     }
     let mut times: Vec<f64> = Vec::new();
     for _ in 0..3 {
-        let r = curl(&["--socks5-hostname", &via, "-o", "NUL", "-w", "%{time_total}", TRACE], if slow { 30 } else { 15 });
+        let r = curl(&["--socks5-hostname", &via, "-o", NULL_DEVICE, "-w", "%{time_total}", TRACE], if slow { 30 } else { 15 });
         if r.ok {
             if let Ok(t) = r.out.trim().parse::<f64>() { times.push(t * 1000.0); }
         }
@@ -153,7 +154,7 @@ pub fn test_exit(exit: &str, ports: &Ports) -> Value {
     // down from 2.6 GB with 25 MB / 5 MB). Enough to tell good from poor on a home line.
     let bytes = if slow { 1_000_000 } else { 5_000_000 };
     let url = format!("https://speed.cloudflare.com/__down?bytes={bytes}");
-    let d = curl(&["--socks5-hostname", &via, "-o", "NUL", "-w", "%{speed_download} %{size_download}", &url], if slow { 40 } else { 25 });
+    let d = curl(&["--socks5-hostname", &via, "-o", NULL_DEVICE, "-w", "%{speed_download} %{size_download}", &url], if slow { 40 } else { 25 });
     let nums: Vec<f64> = d.out.trim().split(' ').map(|x| if x.is_empty() { 0.0 } else { x.parse::<f64>().unwrap_or(f64::NAN) }).collect();
     let bps = nums.first().copied().unwrap_or(f64::NAN);
     let size = nums.get(1).copied().unwrap_or(f64::NAN);

@@ -174,6 +174,7 @@ name = "sphere-vpn"
 version = "1.0.0"
 dependencies = [
  "base64",
+ "libc",
  "ring",
  "serde",
  "serde_json",
