@@ -16,6 +16,21 @@ const ICONS = {
 let last = null;
 let busy = false;
 let pendingExit = null;
+// The connection links are fetched on their own (/api/links), only when they changed: the
+// 4-second status poll never carries them.
+let links = {};
+let linksId = null;
+async function loadLinks() {
+  const r = await fetch('/api/links', { cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const j = await r.json();
+  links = Object.fromEntries(j.profiles.map((p) => [p.name, p.link]));
+  linksId = j.linksId;
+}
+async function linkFor(p) {
+  if (!links[p.name] || (last && last.linksId !== linksId)) await loadLinks();
+  return links[p.name];
+}
 
 function el(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
@@ -135,17 +150,20 @@ function profileRow(p) {
     el('i', { class: 'swatch' }),
     el('div', {}, el('div', { class: 'name', text: p.label }), el('div', { class: 'note', text: p.note })),
     el('div', { class: 'actions' },
-      iconBtn('copy', `Copy ${p.label} link`, () => copy(p.link, `${p.label} link copied`)),
-      iconBtn('qr', `Show ${p.label} QR code`, () => showQr(p))));
+      iconBtn('copy', `Copy ${p.label} link`, () => withLink(p, (link) => copy(link, `${p.label} link copied`))),
+      iconBtn('qr', `Show ${p.label} QR code`, () => withLink(p, (link) => showQr(p, link)))));
+}
+async function withLink(p, fn) {
+  try { fn(await linkFor(p)); } catch (e) { toast(`Failed: ${e.message}`); }
 }
 async function copy(text, msg) {
   try { await navigator.clipboard.writeText(text); toast(msg); } catch { prompt('Copy this link:', text); }
 }
-function showQr(p) {
+function showQr(p, link) {
   $('qr-title').textContent = p.label;
   const box = $('qr'); box.replaceChildren();
   if (typeof qrcode === 'function') {
-    const q = qrcode(0, 'M'); q.addData(p.link); q.make();
+    const q = qrcode(0, 'M'); q.addData(link); q.make();
     box.innerHTML = q.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
   } else box.textContent = 'QR library failed to load.';
   $('qr-dialog').showModal();
@@ -180,16 +198,24 @@ function render(s) {
   document.title = overall === 'up' ? 'VPN' : `VPN · ${word}`;
   summary(s, exit);
   $('exits').replaceChildren(...['warp', 'tor', 'direct'].map((id) => exitRow(id, s, id === exit)));
-  const key = s.profiles.map((p) => p.link).join('|');
+  const key = s.profiles.map((p) => p.name).join('|');
   if ($('profiles').dataset.key !== key) {
     $('profiles').dataset.key = key;
     $('profiles').replaceChildren(...s.profiles.map(profileRow));
+  }
+  // New links (rotated here or in another tab): drop the old ones; the next copy fetches them.
+  if (linksId && s.linksId !== linksId) { links = {}; linksId = null; }
+  // Fetched ahead (once per change), so a copy runs straight from the click: Safari only lets a
+  // page write the clipboard while the click is still current.
+  if (!linksId && !loadLinks.busy) {
+    loadLinks.busy = true;
+    loadLinks().catch(() => {}).finally(() => { loadLinks.busy = false; });
   }
   details(s);
 }
 
 async function refresh() {
-  if (busy) return;
+  if (busy || document.hidden) return;
   try {
     const r = await fetch('/api/state', { cache: 'no-store' });
     if (r.status === 401) { location.href = 'https://auth.spherein.space/login?rd=' + encodeURIComponent(location.href); return; }
@@ -209,3 +235,5 @@ $('rotate').addEventListener('click', () => {
 });
 refresh();
 setInterval(refresh, 4000);
+// No polling while the tab is hidden; catch up at once when it shows again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });

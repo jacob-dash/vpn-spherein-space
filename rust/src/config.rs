@@ -39,23 +39,35 @@ pub struct Ports {
     pub api: u16,         // sing-box clash API (loopback, secret)
 }
 
+pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095 };
+
 impl Ports {
-    // SPHERE_VPN_TEST_PORTS (nine ports, comma separated, in the order above) is for a test
-    // copy next to the live panel. Unset, the ports are the fixed ones.
-    pub fn load() -> Ports {
-        let d = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095 };
-        let Ok(v) = std::env::var("SPHERE_VPN_TEST_PORTS") else { return d };
-        let p: Vec<u16> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        if p.len() != 9 {
-            return d;
+    /// SPHERE_VPN_TEST_PORTS (nine ports, comma separated, in the order above) is for a test
+    /// copy next to the live panel; the bool says whether it is set. A list that isn't exactly
+    /// nine ports is refused instead of quietly falling back to the live ones.
+    pub fn load() -> Result<(Ports, bool), String> {
+        match std::env::var("SPHERE_VPN_TEST_PORTS") {
+            Err(_) => Ok((LIVE_PORTS, false)),
+            Ok(v) => Ports::parse(&v).map(|p| (p, true)),
         }
-        Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8] }
+    }
+    pub fn parse(v: &str) -> Result<Ports, String> {
+        let p: Vec<u16> = v.split(',').map(|x| x.trim().parse::<u16>()).collect::<Result<_, _>>()
+            .map_err(|_| format!("SPHERE_VPN_TEST_PORTS={v:?} is not a list of ports"))?;
+        if p.len() != 9 || p.contains(&0) {
+            return Err(format!("SPHERE_VPN_TEST_PORTS needs nine ports, got {v:?}"));
+        }
+        let live = [8850, 8851, 2080, 2081, 2082, 2083, 9052, 9053, 9095];
+        if let Some(x) = p.iter().find(|x| live.contains(x)) {
+            return Err(format!("SPHERE_VPN_TEST_PORTS uses port {x}, which the live panel owns"));
+        }
+        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8] })
     }
 }
 
 pub struct Paths {
-    pub data: String,   // %LOCALAPPDATA%\sphere-vpn
-    pub bin: String,    // <data>\bin
+    pub data: String,   // %LOCALAPPDATA%\sphere-vpn (SPHERE_VPN_DATA overrides)
+    pub bin: String,    // <data>\bin (SPHERE_VPN_BIN overrides)
     pub root: String,   // the repo folder (public\, bin.sha256)
 }
 
@@ -63,23 +75,40 @@ pub fn join(a: &str, b: &str) -> String {
     format!("{}\\{}", a.trim_end_matches('\\'), b)
 }
 
+fn env_path(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| v.replace('/', "\\").trim_end_matches('\\').to_string())
+}
+
 impl Paths {
-    pub fn load() -> Paths {
-        let local = std::env::var("LOCALAPPDATA").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| ".".into()).replace('/', "\\");
-        let data = join(&local, "sphere-vpn");
+    /// The live data folder, %LOCALAPPDATA%\sphere-vpn.
+    pub fn live_data() -> String {
+        join(&env_path("LOCALAPPDATA").unwrap_or_else(|| ".".into()), "sphere-vpn")
+    }
+    /// `test`: a test copy (SPHERE_VPN_TEST_PORTS) must name its own data folder in
+    /// SPHERE_VPN_DATA, or it would rewrite the live state.json, sing-box.json and torrc.
+    /// It may point SPHERE_VPN_BIN at the live bin folder: those files are only read and run.
+    pub fn load(test: bool) -> Result<Paths, String> {
+        let live = Paths::live_data();
+        let data = env_path("SPHERE_VPN_DATA").unwrap_or_else(|| live.clone());
+        if test && data.eq_ignore_ascii_case(&live) {
+            return Err("a test copy (SPHERE_VPN_TEST_PORTS) needs its own data folder in SPHERE_VPN_DATA".into());
+        }
         // The exe sits in <repo>\dist; SPHERE_VPN_ROOT overrides.
-        let root = std::env::var("SPHERE_VPN_ROOT").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        let root = env_path("SPHERE_VPN_ROOT").unwrap_or_else(|| {
             std::env::current_exe().ok()
                 .and_then(|e| e.parent().and_then(|d| d.parent()).map(|r| r.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| ".".into())
         });
-        Paths { bin: join(&data, "bin"), data, root: root.replace('/', "\\") }
+        let bin = env_path("SPHERE_VPN_BIN").unwrap_or_else(|| join(&data, "bin"));
+        Ok(Paths { bin, data, root: root.replace('/', "\\") })
     }
     pub fn state(&self) -> String { join(&self.data, "state.json") }
     pub fn gateway_open(&self) -> String { join(&self.data, "gateway-open.json") }
     pub fn results(&self) -> String { join(&self.data, "results.json") }
     pub fn sing_box_json(&self) -> String { join(&self.data, "sing-box.json") }
     pub fn torrc(&self) -> String { join(&self.data, "torrc") }
+    pub fn remote_test(&self) -> String { join(&self.data, "remote-test.json") }
+    pub fn children(&self) -> String { join(&self.data, "children.pids") }
 }
 
 fn rand(n: usize) -> String {
@@ -89,11 +118,32 @@ pub fn new_ws_path() -> String {
     format!("/t/{}", rand(18))
 }
 
-pub fn load_state(paths: &Paths) -> Map<String, Value> {
-    let mut s = match fs::read_to_string(paths.state()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
+/// The saved state, or None when there is none yet (first run). A file that exists but can't
+/// be read or parsed is an error, never "no state": starting fresh would replace the WARP key,
+/// every UUID and the websocket path, and lock every device out without a word.
+pub fn read_state(file: &str) -> Result<Option<Map<String, Value>>, String> {
+    let mut tries = 0;
+    let text = loop {
+        match fs::read(file) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A backup or virus scanner can hold the file for a moment.
+            Err(e) if tries < 10 => { tries += 1; let _ = e; std::thread::sleep(std::time::Duration::from_millis(500)); }
+            Err(e) => return Err(format!("cannot read {file}: {e}")),
+        }
     };
+    let text = String::from_utf8(text).map_err(|_| format!("{file} is not UTF-8"))?;
+    match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
+        Ok(Value::Object(m)) => Ok(Some(m)),
+        Ok(_) => Err(format!("{file} is not a JSON object")),
+        Err(e) => Err(format!("{file} is not valid JSON: {e}")),
+    }
+}
+
+pub fn load_state(paths: &Paths) -> Result<Map<String, Value>, String> {
+    let mut s = read_state(&paths.state())?.unwrap_or_default();
+    // The WARP account token was never used; it only widened what a leaked state.json gives away.
+    if let Some(Value::Object(w)) = s.get_mut("warp") { w.remove("token"); }
     if !truthy(s.get("wsPath")) {
         s.insert("wsPath".into(), Value::from(new_ws_path()));
     }
@@ -115,7 +165,7 @@ pub fn load_state(paths: &Paths) -> Map<String, Value> {
     if matches!(s.get("torOverWarp"), None | Some(Value::Null)) {
         s.insert("torOverWarp".into(), Value::Bool(true));
     }
-    s
+    Ok(s)
 }
 
 // The gateway lets the websocket path through without a portal session. It reads the
@@ -171,6 +221,10 @@ pub fn vless_link(s: &Map<String, Value>, profile: &Profile) -> String {
 // whether ip_is_private unmaps first is not something to rely on.
 /// The inbounds for programs on this PC (`127.0.0.1:2080-2083`).
 const LOCAL_INBOUNDS: [&str; 4] = ["local", "local-warp", "local-tor", "local-direct"];
+/// The local inbounds whose names are resolved here (all but Tor-only).
+const LOCAL_RESOLVED: [&str; 3] = ["local", "local-warp", "local-direct"];
+/// This PC's own loopback, as the local proxies must never reach it.
+const LOOPBACK: [&str; 5] = ["127.0.0.0/8", "::1/128", "::ffff:127.0.0.0/104", "0.0.0.0/32", "::/128"];
 
 fn local_only() -> Vec<Value> {
     vec![
@@ -213,8 +267,15 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
     // connection back to this PC's own loopback, so a request can't loop through sing-box into
     // itself (or into another local service) over Direct. Nothing needs a proxy to reach localhost.
-    rules.push(json!({ "inbound": LOCAL_INBOUNDS, "ip_cidr": ["127.0.0.0/8", "::1/128", "::ffff:127.0.0.0/104", "0.0.0.0/32", "::/128"],
+    rules.push(json!({ "inbound": LOCAL_INBOUNDS, "ip_cidr": LOOPBACK,
         "domain": ["localhost"], "domain_suffix": [".localhost"], "action": "reject" }));
+    // That rule sees only what the program typed. A public name that points at 127.0.0.1 would
+    // still get through Direct, so names are resolved here (over DoH through WARP) and the
+    // address checked again. Tor-only (2082) keeps its names unresolved: the Tor exit resolves them.
+    // The default-exit proxy (2080) resolves too, also while Tor is the default, like the
+    // remote Default-exit profile does.
+    rules.push(json!({ "inbound": LOCAL_RESOLVED, "action": "resolve" }));
+    rules.push(json!({ "inbound": LOCAL_RESOLVED, "ip_cidr": LOOPBACK, "action": "reject" }));
     // sing-box routes a UDP association on its first packet only; later datagrams in
     // the same association may name any address. Through Direct that would let a
     // device reach 127.0.0.1 or the LAN, so remote UDP never takes Direct: it goes
@@ -301,4 +362,98 @@ pub fn torrc(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> String {
         lines.push(format!("Socks5Proxy 127.0.0.1:{}", ports.warp));
     }
     lines.join("\n") + "\n"
+}
+
+/// How private an exit is. A switch to a more private default closes the connections still
+/// leaving through the less private ones.
+pub fn privacy_rank(exit: &str) -> u8 {
+    match exit { "tor" => 2, "warp" => 1, _ => 0 }
+}
+
+/// The selector changes for a new default exit, in the order to apply them, as
+/// (selector, new, old). Moving to Tor sets UDP first; moving away from Tor sets TCP first.
+/// Either way remote UDP is never on a less private exit than TCP while the switch is half done.
+pub fn exit_plan(new: &str, old_exit: &str, old_udp: &str) -> Vec<(&'static str, String, String)> {
+    let tcp = ("exit", new.to_string(), old_exit.to_string());
+    let udp = ("udp-exit", udp_exit(new).to_string(), old_udp.to_string());
+    let plan = if new == "tor" { vec![udp, tcp] } else { vec![tcp, udp] };
+    plan.into_iter().filter(|(_, n, o)| n != o).collect()
+}
+
+/// A short fingerprint of the connection links, so the page knows when to fetch them again
+/// without the links themselves riding along in every poll.
+pub fn links_id(s: &Map<String, Value>) -> String {
+    let all: Vec<String> = PROFILES.iter().map(|p| vless_link(s, p)).collect();
+    let d = ring::digest::digest(&ring::digest::SHA256, all.join("\n").as_bytes());
+    crate::util::hex(&d.as_ref()[..6])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sphere-vpn-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_ports_must_be_nine_and_not_the_live_ones() {
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095").is_ok());
+        assert!(Ports::parse("18850,18851").is_err());
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,x").is_err());
+        assert!(Ports::parse("8850,18851,12080,12081,12082,12083,19052,19053,19095").is_err());
+    }
+
+    #[test]
+    fn a_broken_state_file_is_an_error_not_a_first_run() {
+        let d = dir("state");
+        let f = d.join("state.json").to_string_lossy().into_owned();
+        assert_eq!(read_state(&f).unwrap(), None);
+        fs::write(&f, "{\"wsPath\":\"/t/x\"").unwrap();
+        assert!(read_state(&f).is_err());
+        fs::write(&f, "[1]").unwrap();
+        assert!(read_state(&f).is_err());
+        fs::write(&f, "\u{feff}{\"wsPath\":\"/t/x\"}").unwrap();
+        assert_eq!(read_state(&f).unwrap().unwrap()["wsPath"], "/t/x");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_state_drops_the_warp_token_and_keeps_secrets() {
+        let d = dir("load");
+        let paths = Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new() };
+        fs::write(paths.state(), r#"{"wsPath":"/t/keep","apiSecret":"s","warp":{"id":"a","token":"t","private_key":"k"}}"#).unwrap();
+        let s = load_state(&paths).unwrap();
+        assert_eq!(s["wsPath"], "/t/keep");
+        assert!(s["warp"].get("token").is_none());
+        assert_eq!(s["warp"]["private_key"], "k");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exit_switches_never_leave_udp_less_private_than_tcp() {
+        assert_eq!(exit_plan("tor", "warp", "warp"), vec![("udp-exit", "tor".into(), "warp".into()), ("exit", "tor".into(), "warp".into())]);
+        assert_eq!(exit_plan("warp", "tor", "tor"), vec![("exit", "warp".into(), "tor".into()), ("udp-exit", "warp".into(), "tor".into())]);
+        assert_eq!(exit_plan("direct", "warp", "warp"), vec![("exit", "direct".into(), "warp".into())]);
+        assert!(exit_plan("warp", "warp", "warp").is_empty());
+        assert!(privacy_rank("tor") > privacy_rank("warp") && privacy_rank("warp") > privacy_rank("direct"));
+    }
+
+    #[test]
+    fn local_proxies_resolve_names_before_the_loopback_check() {
+        let paths = Paths { data: "d".into(), bin: "b".into(), root: "r".into() };
+        let mut s = Map::new();
+        s.insert("exit".into(), Value::from("warp"));
+        let c = sing_box_config(&s, &LIVE_PORTS, &paths);
+        let rules = c["route"]["rules"].as_array().unwrap();
+        let resolve = rules.iter().position(|r| r["action"] == "resolve" && r["inbound"][0] == "local").unwrap();
+        let reject = rules.iter().rposition(|r| r["action"] == "reject" && r["inbound"][0] == "local").unwrap();
+        assert!(reject == resolve + 1);
+        assert!(!rules[resolve]["inbound"].as_array().unwrap().iter().any(|i| i == "local-tor"));
+        let to_direct = rules.iter().position(|r| r["outbound"] == "direct").unwrap();
+        assert!(reject < to_direct);
+    }
 }

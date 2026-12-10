@@ -33,9 +33,23 @@ const STATE = path.join(DATA, 'state.json');
 const rand = (n) => crypto.randomBytes(n).toString('base64url');
 export const newWsPath = () => `/t/${rand(18)}`;
 
+// A state.json that exists but can't be read or parsed is an error, never "no state": starting
+// fresh would replace the WARP key, every UUID and the websocket path and lock every device out.
 export function loadState() {
   let s = {};
-  try { s = JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch {}
+  let text = null;
+  for (let i = 0; ; i++) {
+    try { text = fs.readFileSync(STATE, 'utf8'); break; } catch (e) {
+      if (e.code === 'ENOENT') break;
+      if (i >= 10) throw new Error(`cannot read ${STATE}: ${e.message}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);   // held by a scanner for a moment
+    }
+  }
+  if (text != null) {
+    try { s = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) { throw new Error(`${STATE} is not valid JSON: ${e.message}`); }
+    if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error(`${STATE} is not a JSON object`);
+  }
+  if (s.warp) delete s.warp.token;   // never used; it only widened what a leaked state.json gives away
   s.wsPath ||= newWsPath();
   s.apiSecret ||= rand(24);
   s.users ||= {};
@@ -74,6 +88,18 @@ const LOCAL_ONLY = [
 
 // The outbound for remote UDP on the Default-exit profile, given the default exit.
 export const udpExit = (exit) => (exit === 'tor' ? 'tor' : 'warp');
+
+// How private an exit is; a switch to a more private default closes connections on less private ones.
+export const privacyRank = (e) => ({ tor: 2, warp: 1 })[e] || 0;
+
+// Selector changes for a new default exit, in order: [selector, new, old]. Moving to Tor sets UDP
+// first, moving away sets TCP first, so remote UDP is never less private than TCP in between.
+export function exitPlan(exit, oldExit, oldUdp) {
+  const tcp = ['exit', exit, oldExit], udp = ['udp-exit', udpExit(exit), oldUdp];
+  return (exit === 'tor' ? [udp, tcp] : [tcp, udp]).filter(([, n, o]) => n !== o);
+}
+
+export const linksId = (s) => crypto.createHash('sha256').update(PROFILES.map((p) => vlessLink(s, p)).join('\n')).digest('hex').slice(0, 12);
 
 export function singBoxConfig(s) {
   const w = s.warp;
@@ -131,6 +157,10 @@ export function singBoxConfig(s) {
         // back to this PC's own loopback, so a request can't loop through sing-box into itself.
         { inbound: ['local', 'local-warp', 'local-tor', 'local-direct'], ip_cidr: ['127.0.0.0/8', '::1/128', '::ffff:127.0.0.0/104', '0.0.0.0/32', '::/128'],
           domain: ['localhost'], domain_suffix: ['.localhost'], action: 'reject' },
+        // Names are resolved (DoH through WARP) and the address checked again, so a public name that
+        // points at 127.0.0.1 can't get through Direct. Tor-only keeps names for the Tor exit.
+        { inbound: ['local', 'local-warp', 'local-direct'], action: 'resolve' },
+        { inbound: ['local', 'local-warp', 'local-direct'], ip_cidr: ['127.0.0.0/8', '::1/128', '::ffff:127.0.0.0/104', '0.0.0.0/32', '::/128'], action: 'reject' },
         // sing-box routes a UDP association on its first packet only; later datagrams in
         // the same association may name any address. Through Direct that would let a
         // device reach 127.0.0.1 or the LAN, so remote UDP never takes Direct: it goes

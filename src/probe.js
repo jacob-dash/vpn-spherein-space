@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { BIN, DATA, HOST, PORTS } from './config.js';
+import { writeAtomic } from './sphere-kit.mjs';
 
 const CURL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'curl.exe');
 const TRACE = 'https://www.cloudflare.com/cdn-cgi/trace';
@@ -82,7 +83,7 @@ export async function testRemote(state) {
   const started = new Date().toISOString();
   const port = await freePort();
   const cfgPath = path.join(DATA, 'remote-test.json');
-  fs.writeFileSync(cfgPath, JSON.stringify({
+  writeAtomic(cfgPath, JSON.stringify({
     log: { level: 'error' },
     inbounds: [{ type: 'socks', listen: '127.0.0.1', listen_port: port }],
     outbounds: [{ type: 'vless', server: HOST, server_port: 443, uuid: state.users.auto,

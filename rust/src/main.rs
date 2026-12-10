@@ -20,14 +20,16 @@ mod sphere_kit;
 mod util;
 
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
@@ -35,11 +37,95 @@ use serde_json::{json, Map, Value};
 
 use config::{join, Paths, Ports, EXITS, HOST, PROFILES};
 use probe::NO_WINDOW;
-use util::{iso, now_iso, pretty, truthy};
+use util::{iso, now_iso, pretty, spawn_thread, truthy};
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn TerminateProcess(handle: *mut core::ffi::c_void, code: u32) -> i32;
+    fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+    fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+    fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+// ------------------------------------------------------------------- job ----
+// sing-box, Tor and the remote-test client live in a kill-on-close job: however the panel
+// ends (crash, abort, taskkill without /T), Windows ends them too, so no orphan keeps the ports.
+#[repr(C)]
+#[derive(Default)]
+struct BasicLimit {
+    per_process_user_time: i64,
+    per_job_user_time: i64,
+    limit_flags: u32,
+    min_working_set: usize,
+    max_working_set: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+#[repr(C)]
+#[derive(Default)]
+struct ExtendedLimit {
+    basic: BasicLimit,
+    io: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory: usize,
+    peak_job_memory: usize,
+}
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+fn make_job() -> Option<usize> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job.is_null() { return None; }
+        let mut info = ExtendedLimit::default();
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const ExtendedLimit as *const c_void, std::mem::size_of::<ExtendedLimit>() as u32);
+        if ok == 0 { CloseHandle(job); return None; }
+        Some(job as usize)
+    }
+}
+
+fn into_job(job: Option<usize>, child: &Child) {
+    if let Some(j) = job {
+        if unsafe { AssignProcessToJobObject(j as *mut c_void, child.as_raw_handle()) } == 0 {
+            log!("could not put PID {} in the panel's job: {}", child.id(), std::io::Error::last_os_error());
+        }
+    }
+}
+
+// Ends a process from an earlier run, but only if that PID still runs `exe` (a PID can be reused).
+fn end_leftover(pid: u32, exe: &str) {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return; }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name.eq_ignore_ascii_case(exe) {
+                log!("ending leftover {exe} (PID {pid}) from an earlier run");
+                TerminateProcess(h, 1);
+            }
+        }
+        CloseHandle(h);
+    }
+}
+
+// children.pids: "<pid>\t<exe>" per running child, so the next start can end exactly those.
+fn record_children() {
+    let a = app();
+    let lines: String = a.procs.iter()
+        .filter_map(|p| lock(&p.pid).clone().map(|(pid, exe)| format!("{pid}\t{exe}\n"))).collect();
+    let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.children()), lines.as_bytes());
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -62,10 +148,11 @@ struct Proc {
     name: &'static str,
     info: Mutex<ProcInfo>,
     handle: Mutex<Option<usize>>,   // the running child's process handle, for a deliberate kill
+    pid: Mutex<Option<(u32, String)>>,   // its PID and exe, for children.pids
 }
 impl Proc {
     fn new(name: &'static str) -> Proc {
-        Proc { name, handle: Mutex::new(None), info: Mutex::new(ProcInfo { running: false, started_at: SystemTime::now(), started: Instant::now(),
+        Proc { name, handle: Mutex::new(None), pid: Mutex::new(None), info: Mutex::new(ProcInfo { running: false, started_at: SystemTime::now(), started: Instant::now(),
             restarts: 0, failures: 0, last_exit: None, blocked: None, expect_exit: false, killed: false }) }
     }
 }
@@ -89,8 +176,8 @@ struct App {
     mutate: Mutex<()>,   // one state-changing request at a time
     started: Instant,
     pinned: Vec<(String, String)>,   // file -> sha256, from bin.sha256
-    verified: Mutex<HashMap<String, String>>,   // file -> "size:mtime" it was last verified at
     tor_helpers: Vec<String>,
+    job: Option<usize>,
 }
 static APP: OnceLock<App> = OnceLock::new();
 fn app() -> &'static App {
@@ -124,8 +211,7 @@ fn read_manifest(paths: &Paths) -> Vec<(String, String)> {
     pinned
 }
 
-fn sha256_file(file: &str) -> std::io::Result<String> {
-    let mut f = fs::File::open(file)?;
+fn sha256_of(f: &mut fs::File) -> std::io::Result<String> {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -136,28 +222,57 @@ fn sha256_file(file: &str) -> std::io::Result<String> {
     Ok(util::hex(ctx.finish().as_ref()))
 }
 
-fn binary_ok(paths: &Paths, pinned: &[(String, String)], verified: &Mutex<HashMap<String, String>>, file: &str) -> bool {
-    let rel = file.strip_prefix(&format!("{}\\", paths.bin)).unwrap_or(file);
+// The file's bytes are hashed on every start (no size/mtime shortcut: both can be set back),
+// through a handle that lets others read but not write, rename or delete the file. The handle
+// comes back to the caller, who keeps it until the process has started, so nothing can swap the
+// file between the check and the start. Tor's transports are started by Tor later; for those the
+// check is the hash alone.
+const FILE_SHARE_READ: u32 = 1;
+
+fn verify_binary(paths: &Paths, pinned: &[(String, String)], file: &str) -> Result<fs::File, String> {
+    let rel = file.strip_prefix(&format!("{}\\", paths.bin)).unwrap_or(file).to_string();
     let Some((_, want)) = pinned.iter().find(|(f, _)| f == file) else {
         log!("INTEGRITY: {rel} is not listed in bin.sha256; refusing to start it");
-        return false;
+        return Err(format!("{rel} is not listed in bin.sha256"));
     };
-    let Ok(st) = fs::metadata(file) else {
-        log!("INTEGRITY: {rel} is missing; refusing to start it");
-        return false;
+    let mut f = match fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log!("INTEGRITY: {rel} is missing; refusing to start it");
+            return Err(format!("{rel} is missing"));
+        }
+        Err(e) => {
+            log!("INTEGRITY: cannot open {rel} for checking ({e}); refusing to start it");
+            return Err(format!("cannot open {rel}"));
+        }
     };
-    let stamp = format!("{}:{:?}", st.len(), st.modified().ok());
-    if lock(verified).get(file) == Some(&stamp) {
-        return true;
-    }
-    let got = sha256_file(file).unwrap_or_else(|e| format!("(unreadable: {e})"));
+    let got = sha256_of(&mut f).unwrap_or_else(|e| format!("(unreadable: {e})"));
     if &got != want {
         log!("INTEGRITY: {rel} sha256 {got} does not match bin.sha256 ({want}); REFUSING TO START IT. If this was a deliberate upgrade, update bin.sha256 (see README).");
-        lock(verified).remove(file);
-        return false;
+        return Err(format!("{rel} failed its integrity check"));
     }
-    lock(verified).insert(file.to_string(), stamp);
-    true
+    Ok(f)
+}
+
+// Starts a pinned binary from the bin folder: checked, held while it starts, put in the job.
+enum SpawnError {
+    Integrity(String),   // missing, unlisted or changed: never started
+    Start(String),       // checked, but Windows could not start it
+}
+impl SpawnError {
+    fn text(self) -> String { match self { SpawnError::Integrity(e) | SpawnError::Start(e) => e } }
+}
+
+fn spawn_pinned(exe: &str, args: &[String], cwd: &str, piped: bool) -> Result<Child, SpawnError> {
+    let a = app();
+    let guard = verify_binary(&a.paths, &a.pinned, exe).map_err(SpawnError::Integrity)?;
+    let out = || if piped { Stdio::piped() } else { Stdio::null() };
+    let child = Command::new(exe).args(args).current_dir(cwd)
+        .stdin(Stdio::null()).stdout(out()).stderr(out()).creation_flags(NO_WINDOW).spawn()
+        .map_err(|e| SpawnError::Start(e.to_string()))?;
+    drop(guard);
+    into_job(a.job, &child);
+    Ok(child)
 }
 
 // ------------------------------------------------------------- processes ----
@@ -167,28 +282,28 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
     let name = p.name;
     loop {
         // Tor launches the pluggable transports itself, so check them before Tor starts.
-        let mut files = vec![exe.clone()];
-        if name == "tor" { files.extend(a.tor_helpers.iter().cloned()); }
-        if !files.iter().all(|f| binary_ok(&a.paths, &a.pinned, &a.verified, f)) {
+        util::cap_foreign_log(&log_file, 2 * util::log_cap(), false);
+        let helpers_ok = name != "tor" || a.tor_helpers.iter().all(|f| verify_binary(&a.paths, &a.pinned, f).is_ok());
+        let spawned = if helpers_ok { spawn_pinned(&exe, &args, &a.paths.data, true) } else { Err(SpawnError::Integrity(String::new())) };
+        if let Err(SpawnError::Integrity(_)) = spawned {
             lock(&p.info).blocked = Some("binary failed its integrity check");
             std::thread::sleep(Duration::from_secs(5 * 60));   // re-checked, so restoring the right file recovers without a restart
             continue;
         }
         lock(&p.info).blocked = None;
-        util::cap_foreign_log(&log_file, 2 * util::log_cap(), false);
-        let spawned = Command::new(&exe).args(&args).current_dir(&a.paths.data)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(NO_WINDOW).spawn();
         let started = Instant::now();
         let code = match spawned {
-            Err(e) => { log!("{name} could not be started: {e}"); None }
+            Err(e) => { log!("{name} could not be started: {}", e.text()); None }
             Ok(mut child) => {
                 *lock(&p.handle) = Some(child.as_raw_handle() as usize);
+                *lock(&p.pid) = Some((child.id(), exe.clone()));
+                record_children();
                 {
                     let mut i = lock(&p.info);
                     i.running = true; i.started_at = SystemTime::now(); i.started = started; i.killed = false;
                 }
                 if let Some(mut out) = child.stdout.take() {
-                    std::thread::spawn(move || {
+                    spawn_thread(&format!("{name}-out"), 64 * 1024, move || {
                         let mut buf = Vec::new();
                         let mut chunk = [0u8; 2048];
                         loop {
@@ -203,7 +318,7 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
                     });
                 }
                 if let Some(mut err) = child.stderr.take() {
-                    std::thread::spawn(move || {
+                    spawn_thread(&format!("{name}-err"), 64 * 1024, move || {
                         let mut chunk = [0u8; 4096];
                         loop {
                             let n = match err.read(&mut chunk) { Ok(0) | Err(_) => break, Ok(n) => n };
@@ -214,6 +329,8 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
                 }
                 let status = child.wait();
                 *lock(&p.handle) = None;
+                *lock(&p.pid) = None;
+                record_children();
                 status.ok().and_then(|s| s.code())
             }
         };
@@ -379,6 +496,83 @@ fn traffic() -> Value {
     Value::Object(t)
 }
 
+// Ends the connections that went out through the default-exit selectors on an exit less private
+// than `exit`, so switching to Tor doesn't leave open connections on WARP or Direct.
+fn close_less_private(exit: &str) {
+    let Ok(Some(c)) = api("GET", "/connections", None) else { return };
+    let rank = config::privacy_rank(exit);
+    let mut closed = 0;
+    for x in c.get("connections").and_then(Value::as_array).into_iter().flatten() {
+        let chains: Vec<&str> = x.get("chains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let via_default = chains.iter().any(|c| *c == "exit" || *c == "udp-exit");
+        let leaf = chains.first().copied().unwrap_or("");
+        let Some(id) = x.get("id").and_then(Value::as_str) else { continue };
+        if via_default && EXITS.contains(&leaf) && config::privacy_rank(leaf) < rank
+            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            if api("DELETE", &format!("/connections/{id}"), None).is_ok() { closed += 1; }
+        }
+    }
+    if closed > 0 { log!("closed {closed} connection(s) still on a less private exit than {exit}"); }
+}
+
+// Switches the default exit. The two selectors change in the order exit_plan gives; if one
+// change fails, the ones already made are undone. Memory and state.json change only after
+// sing-box took the switch and the file is saved.
+fn set_exit(exit: &str) -> Result<(), String> {
+    let a = app();
+    let _one = lock(&a.mutate);
+    let saved = lock(&a.state).get("exit").and_then(Value::as_str).unwrap_or("warp").to_string();
+    let now = |sel: &str, fallback: &str| api("GET", &format!("/proxies/{sel}"), None).ok().flatten()
+        .and_then(|v| v.get("now").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| fallback.to_string());
+    let old_exit = now("exit", &saved);
+    let old_udp = now("udp-exit", config::udp_exit(&saved));
+    let plan = config::exit_plan(exit, &old_exit, &old_udp);
+    let undo = |done: &[(&str, String, String)]| {
+        for (sel, _, old) in done.iter().rev() {
+            if let Err(e) = api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": old }))) { log!("could not put {sel} back to {old}: {e}"); }
+        }
+    };
+    for (i, (sel, new, _)) in plan.iter().enumerate() {
+        if let Err(e) = api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": new }))) {
+            undo(&plan[..i]);
+            return Err(e);
+        }
+    }
+    let mut st = lock(&a.state).clone();
+    st.insert("exit".into(), Value::from(exit));
+    if let Err(e) = config::save_state(&a.paths, &st) {
+        undo(&plan);
+        return Err(format!("cannot save state.json: {e}"));
+    }
+    *lock(&a.state) = st;
+    if config::privacy_rank(exit) > config::privacy_rank(&old_exit) { close_less_private(exit); }
+    Ok(())
+}
+
+// New UUIDs for every profile and a new websocket path: every device must import its link
+// again. The gateway picks the new path up from gateway-open.json. Nothing changes in memory
+// until both files are written; a failed sing-box.json write puts state.json back.
+fn rotate_links() -> Result<(), String> {
+    let a = app();
+    let _one = lock(&a.mutate);
+    let old = lock(&a.state).clone();
+    let mut st = old.clone();
+    if !matches!(st.get("users"), Some(Value::Object(_))) { st.insert("users".into(), json!({})); }
+    if let Some(Value::Object(users)) = st.get_mut("users") {
+        for pr in PROFILES.iter() { users.insert(pr.name.into(), Value::from(util::uuid_v4())); }
+    }
+    st.insert("wsPath".into(), Value::from(config::new_ws_path()));
+    config::save_state(&a.paths, &st).map_err(|e| format!("cannot save state.json: {e}"))?;
+    let cfg = pretty(&config::sing_box_config(&st, &a.ports, &a.paths));
+    if let Err(e) = sphere_kit::write_atomic(std::path::Path::new(&a.paths.sing_box_json()), cfg.as_bytes()) {
+        if let Err(e2) = config::save_state(&a.paths, &old) { log!("ROTATE: could not put state.json back either: {e2}"); }
+        return Err(format!("cannot write sing-box.json: {e}"));
+    }
+    *lock(&a.state) = st;
+    kill_expected(&a.procs[0]);   // the supervisor starts it again with the new users
+    Ok(())
+}
+
 // ------------------------------------------------------------------ tests ----
 fn run_tests(which: &str) {
     let a = app();
@@ -392,12 +586,9 @@ fn run_tests(which: &str) {
         }
         let r = if e == "remote" {
             // The throwaway client is the pinned sing-box too: checked like every other start.
-            if !binary_ok(&a.paths, &a.pinned, &a.verified, &join(&a.paths.bin, "sing-box.exe")) {
-                json!({ "exit": "remote", "ok": false, "started": now_iso(), "error": "sing-box failed its integrity check" })
-            } else {
-                let state = lock(&a.state).clone();
-                probe::test_remote(&state, &a.paths)
-            }
+            let state = lock(&a.state).clone();
+            let sb = join(&a.paths.bin, "sing-box.exe");
+            probe::test_remote(&state, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text))
         } else {
             probe::test_exit(e, &a.ports)
         };
@@ -506,7 +697,8 @@ fn error(code: u16, msg: &str) -> Resp {
 fn reason(code: u16) -> &'static str {
     match code {
         200 => "OK", 202 => "Accepted", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
-        404 => "Not Found", 415 => "Unsupported Media Type", 431 => "Request Header Fields Too Large", _ => "Internal Server Error",
+        404 => "Not Found", 408 => "Request Timeout", 413 => "Content Too Large", 415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large", 503 => "Service Unavailable", _ => "Internal Server Error",
     }
 }
 
@@ -567,8 +759,20 @@ fn is_token(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(c))
 }
 
+// One read before `deadline`: the per-read timeout alone would let a peer that sends a byte
+// every 29 s hold a thread for as long as it likes.
+fn read_until(s: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() { return Err(std::io::ErrorKind::TimedOut.into()); }
+    s.set_read_timeout(Some(left))?;
+    s.read(buf)
+}
+fn timed_out(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+}
+
 // Err(0): nothing to answer (the peer went away). Err(code): answer with that status.
-fn read_request(s: &mut TcpStream) -> Result<Req, u16> {
+fn read_request(s: &mut TcpStream, deadline: Instant) -> Result<Req, u16> {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 4096];
     let end = loop {
@@ -577,8 +781,10 @@ fn read_request(s: &mut TcpStream) -> Result<Req, u16> {
             break i;
         }
         if buf.len() > 16_384 { return Err(431); }
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => return Err(if buf.is_empty() { 0 } else { 400 }),
+        match read_until(s, &mut chunk, deadline) {
+            Ok(0) => return Err(if buf.is_empty() { 0 } else { 400 }),
+            Err(e) if timed_out(&e) && !buf.is_empty() => return Err(408),
+            Err(_) => return Err(0),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
@@ -626,12 +832,15 @@ fn read_request(s: &mut TcpStream) -> Result<Req, u16> {
 
 const BODY_LIMIT: usize = 10_000;
 
-fn read_body(s: &mut TcpStream, req: &Req) -> Result<Vec<u8>, String> {
+// Err(400 | 408 | 413): the status to answer with.
+fn read_body(s: &mut TcpStream, req: &Req, deadline: Instant) -> Result<Vec<u8>, u16> {
     let mut buf = req.rest.clone();
     let mut chunk = [0u8; 4096];
-    let mut more = |buf: &mut Vec<u8>| -> Result<(), String> {
-        match s.read(&mut chunk) {
-            Ok(0) | Err(_) => Err("aborted".to_string()),
+    let mut more = |buf: &mut Vec<u8>| -> Result<(), u16> {
+        match read_until(s, &mut chunk, deadline) {
+            Ok(0) => Err(400),
+            Err(e) if timed_out(&e) => Err(408),
+            Err(_) => Err(400),
             Ok(n) => { buf.extend_from_slice(&chunk[..n]); Ok(()) }
         }
     };
@@ -641,14 +850,14 @@ fn read_body(s: &mut TcpStream, req: &Req) -> Result<Vec<u8>, String> {
         loop {
             let nl = loop {
                 if let Some(i) = find(&buf[pos..], b"\r\n") { break pos + i; }
-                if buf.len() - pos > 64 { return Err("Bad request".into()); }
+                if buf.len() - pos > 64 { return Err(400); }
                 more(&mut buf)?;
             };
             let size_text = String::from_utf8_lossy(&buf[pos..nl]).into_owned();
-            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16).map_err(|_| "Bad request".to_string())?;
+            let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16).map_err(|_| 400u16)?;
             pos = nl + 2;
             if size == 0 { return Ok(out); }
-            if size > BODY_LIMIT || out.len() + size > BODY_LIMIT { return Err("too large".into()); }
+            if size > BODY_LIMIT || out.len() + size > BODY_LIMIT { return Err(413); }
             while buf.len() < pos + size + 2 { more(&mut buf)?; }
             out.extend_from_slice(&buf[pos..pos + size]);
             pos += size + 2;
@@ -656,9 +865,9 @@ fn read_body(s: &mut TcpStream, req: &Req) -> Result<Vec<u8>, String> {
     }
     let n: usize = match req.first("content-length") {
         None => return Ok(Vec::new()),
-        Some(v) => v.parse().map_err(|_| "too large".to_string())?,
+        Some(v) => v.parse().map_err(|_| 413u16)?,
     };
-    if n > BODY_LIMIT { return Err("too large".into()); }
+    if n > BODY_LIMIT { return Err(413); }
     while buf.len() < n { more(&mut buf)?; }
     buf.truncate(n);
     Ok(buf)
@@ -720,6 +929,16 @@ fn health() -> Value {
     })
 }
 
+fn profile_list(state: &Map<String, Value>, with_links: bool) -> Vec<Value> {
+    PROFILES.iter().map(|p| {
+        let mut o = json!({ "name": p.name, "label": p.label, "note": p.note });
+        if with_links { o["link"] = Value::from(config::vless_link(state, p)); }
+        o
+    }).collect()
+}
+
+// The status. It never carries the connection links: those come from /api/links, which only a
+// security-key session gets, and only when the page needs them (`linksId` says when they changed).
 fn snapshot() -> Value {
     let a = app();
     let state = lock(&a.state).clone();
@@ -738,8 +957,6 @@ fn snapshot() -> Value {
             "blocked": i.blocked,
         }));
     }
-    let profiles: Vec<Value> = PROFILES.iter()
-        .map(|p| json!({ "name": p.name, "label": p.label, "note": p.note, "link": config::vless_link(&state, p) })).collect();
     let warp = state.get("warp");
     let mut device = Map::new();
     for k in ["registered", "endpoint"] {
@@ -757,7 +974,8 @@ fn snapshot() -> Value {
         "testing": testing,
         "results": results,
         "traffic": traffic(),
-        "profiles": profiles,
+        "profiles": profile_list(&state, false),
+        "linksId": config::links_id(&state),
         "local": { "http": format!("127.0.0.1:{}", a.ports.local), "socks": format!("127.0.0.1:{}", a.ports.local),
             "warp": format!("127.0.0.1:{}", a.ports.warp), "tor": format!("127.0.0.1:{}", a.ports.tor) },
         "torOverWarp": state.get("torOverWarp").cloned().unwrap_or(Value::Null),
@@ -765,22 +983,36 @@ fn snapshot() -> Value {
     })
 }
 
-fn route(s: &mut TcpStream, req: &Req) -> Resp {
+fn links() -> Value {
+    let state = lock(&app().state).clone();
+    json!({ "profiles": profile_list(&state, true), "linksId": config::links_id(&state) })
+}
+
+const NEED_KEY: &str = "Sign in with your security key.";
+const FAILED: &str = "The request failed; the details are in server.log.";
+
+fn route(s: &mut TcpStream, req: &Req, deadline: Instant) -> Resp {
     let Some(p) = path_of(&req.target) else { return error(400, "Bad request") };
     if p == "/healthz" { return json_resp(200, health()); }
     let Some(who) = auth::signed_in(req.first("host").as_deref(), req.joined("x-sphere-auth").as_deref(), util::now_secs_f64()) else {
         return error(401, "Sign in at https://auth.spherein.space first.");
     };
-    match signed_in_route(s, req, &p, &who) {
+    match signed_in_route(s, req, &p, &who, deadline) {
         Ok(r) => r,
-        Err(e) => { log!("request failed {p} {e}"); error(500, &e) }
+        // The details stay in the log: they name files, ports and parser internals.
+        Err(e) => { log!("request failed {} {p}: {e}", req.method); error(500, FAILED) }
     }
 }
 
-fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Value>) -> Result<Resp, String> {
+fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Value>, deadline: Instant) -> Result<Resp, String> {
     let a = app();
     let login = who.get("login").map(|l| l.as_str().map(str::to_string).unwrap_or_else(|| l.to_string())).unwrap_or_else(|| "undefined".into());
+    let strong = auth::strong(who);
     if req.method == "GET" {
+        // The status may be read by any owner session (the API gateway's `api` keys use it).
+        if p == "/api/state" { return Ok(json_resp(200, snapshot())); }
+        if !strong { return Ok(error(403, NEED_KEY)); }
+        if p == "/api/links" { return Ok(json_resp(200, links())); }
         if let Some((file, ctype)) = static_file(p) {
             let path = join(&join(&a.paths.root, "public"), file);
             let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -792,9 +1024,9 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             let body = fs::read(&path).map_err(|e| e.to_string())?;
             return Ok(Resp { code: 200, ctype, body, etag: Some(etag) });
         }
-        if p == "/api/state" { return Ok(json_resp(200, snapshot())); }
     }
     if req.method != "POST" { return Ok(error(404, "Not found")); }
+    if !strong { return Ok(error(403, NEED_KEY)); }
     // Cross-site form posts can't set this; the page always does.
     if req.first("content-type").as_deref() != Some("application/json") { return Ok(error(415, "JSON only")); }
     if let Some(origin) = req.joined("origin") {
@@ -803,21 +1035,21 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
     if req.joined("expect").map(|e| e.eq_ignore_ascii_case("100-continue")).unwrap_or(false) {
         let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
     }
-    let raw = read_body(s, req)?;
-    let body: Value = if raw.is_empty() { json!({}) } else { serde_json::from_slice(&raw).map_err(|e| e.to_string())? };
-    if body.is_null() { return Err("Cannot read properties of null (reading 'exit')".into()); }
+    let raw = match read_body(s, req, deadline) {
+        Ok(b) => b,
+        Err(code) => return Ok(error(code, match code { 413 => "Too large", 408 => "Request timeout", _ => "Bad request" })),
+    };
+    let body = if raw.is_empty() { Map::new() } else {
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(Value::Object(m)) => m,
+            _ => return Ok(error(400, "Bad request")),
+        }
+    };
     let wanted = body.get("exit");
     match p {
         "/api/exit" => {
             let Some(exit) = wanted.and_then(Value::as_str).filter(|e| EXITS.contains(e)) else { return Ok(error(400, "Unknown exit")) };
-            let _one = lock(&a.mutate);
-            api("PUT", "/proxies/exit", Some(json!({ "name": exit })))?;
-            api("PUT", "/proxies/udp-exit", Some(json!({ "name": config::udp_exit(exit) })))?;
-            {
-                let mut st = lock(&a.state);
-                st.insert("exit".into(), Value::from(exit));
-                config::save_state(&a.paths, &st).map_err(|e| e.to_string())?;
-            }
+            set_exit(exit)?;
             log!("{login} set the default exit to {exit}");
             Ok(json_resp(200, json!({ "ok": true })))
         }
@@ -825,30 +1057,19 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             let which = if truthy(wanted) { wanted.and_then(Value::as_str).unwrap_or("") } else { "all" };
             if which != "all" && which != "remote" && !EXITS.contains(&which) { return Ok(error(400, "Unknown exit")); }
             let which = which.to_string();
-            std::thread::spawn(move || run_tests(&which));
+            if !spawn_thread("tests", 256 * 1024, move || run_tests(&which)) { return Err("could not start the test thread".into()); }
             Ok(json_resp(202, json!({ "ok": true })))
         }
         "/api/tor/newnym" => {
+            if !lock(&a.procs[1].info).running || a.tor_progress.load(Ordering::Relaxed) < 100 {
+                return Ok(error(503, "Tor is not running yet"));
+            }
             new_tor_identity()?;
             log!("{login} asked Tor for new circuits");
             Ok(json_resp(200, json!({ "ok": true })))
         }
         "/api/rotate" => {
-            if !auth::strong(who) { return Ok(error(403, "Sign in with your security key to replace the links.")); }
-            // New UUIDs for every profile and a new websocket path: every device must import
-            // its link again. The gateway picks the new path up from gateway-open.json.
-            let _one = lock(&a.mutate);
-            {
-                let mut st = lock(&a.state);
-                if !matches!(st.get("users"), Some(Value::Object(_))) { st.insert("users".into(), json!({})); }
-                if let Some(Value::Object(users)) = st.get_mut("users") {
-                    for pr in PROFILES.iter() { users.insert(pr.name.into(), Value::from(util::uuid_v4())); }
-                }
-                st.insert("wsPath".into(), Value::from(config::new_ws_path()));
-                config::save_state(&a.paths, &st).map_err(|e| e.to_string())?;
-                sphere_kit::write_atomic(std::path::Path::new(&a.paths.sing_box_json()), pretty(&config::sing_box_config(&st, &a.ports, &a.paths)).as_bytes()).map_err(|e| e.to_string())?;
-            }
-            kill_expected(&a.procs[0]);   // the supervisor starts it again with the new users
+            rotate_links()?;
             log!("{login} rotated the connection links");
             Ok(json_resp(200, json!({ "ok": true })))
         }
@@ -857,22 +1078,46 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
 }
 
 // The tunnel: the secret path only, piped untouched to sing-box's VLESS inbound.
-// A tunnel is "proven" once sing-box sends something after its 101 Switching Protocols
-// answer: that only happens after a VLESS request with a valid UUID (sing-box writes the
-// VLESS response header with the first bytes from the destination). Only proven tunnels
-// count against MAX_TUNNELS. Until then a tunnel is pending: at most MAX_PENDING_PER_IP per
-// visitor address (X-Forwarded-For, set by the gateway from CF-Connecting-IP) and
-// MAX_PENDING overall, and it is dropped if it hasn't proven itself within PROVE_MS. So
-// holding the path without a UUID can no longer fill the slots.
+// A tunnel is "proven" once sing-box answers 101 Switching Protocols and then sends something
+// more: that only happens after a VLESS request with a valid UUID (sing-box writes the VLESS
+// response header with the first bytes from the destination). Any other answer is passed on
+// but never proves anything. Only proven tunnels count against MAX_TUNNELS. Until then a tunnel
+// is pending: at most MAX_PENDING_PER_IP per visitor address (X-Forwarded-For, set by the
+// gateway from CF-Connecting-IP) and MAX_PENDING overall, and it is dropped if it hasn't proven
+// itself within PROVE_MS. A proven tunnel is closed after IDLE with no bytes either way, or
+// when the other side stops reading for STALL.
 const MAX_TUNNELS: usize = 64;
 const MAX_PENDING: usize = 128;
 const MAX_PENDING_PER_IP: usize = 16;
 const PROVE_MS: u64 = 10_000;
+const IDLE: Duration = Duration::from_secs(30 * 60);
+const TICK: Duration = Duration::from_secs(60);
+const STALL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, PartialEq)]
+enum Proof {
+    Waiting,   // keep watching
+    Proven,    // 101, then more bytes
+    Refused,   // any other answer, or no header end within 16 KiB: never counted
+}
+
+fn proof(seen: &[u8]) -> Proof {
+    let Some(end) = find(seen, b"\r\n\r\n") else {
+        return if seen.len() > 16_384 { Proof::Refused } else { Proof::Waiting };
+    };
+    let line = &seen[..find(seen, b"\r\n").unwrap_or(end)];
+    let mut parts = line.split(|&b| b == b' ');
+    let version_ok = parts.next().map(|v| v.starts_with(b"HTTP/1.")).unwrap_or(false);
+    if !(version_ok && parts.next() == Some(&b"101"[..])) { return Proof::Refused; }
+    if seen.len() > end + 4 { Proof::Proven } else { Proof::Waiting }
+}
 
 fn raw_status(s: &mut TcpStream, line: &str) {
     let _ = s.write_all(format!("HTTP/1.1 {line}\r\nconnection: close\r\n\r\n").as_bytes());
     linger(s);
 }
+
+fn now_ms() -> u64 { util::unix_ms(SystemTime::now()) }
 
 fn tunnel(mut client: TcpStream, req: Req) {
     let a = app();
@@ -905,13 +1150,15 @@ fn tunnel(mut client: TcpStream, req: Req) {
         if n > 0 { t.pending_by_ip.insert(ip.clone(), n); } else { t.pending_by_ip.remove(&ip); }
     };
     let deadline = Instant::now() + Duration::from_millis(PROVE_MS);
+    let last = Arc::new(AtomicU64::new(now_ms()));
+    let idle = |l: &AtomicU64| now_ms().saturating_sub(l.load(Ordering::Relaxed)) >= IDLE.as_millis() as u64;
 
     'pipe: {
         let Ok(mut up) = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], a.ports.vless))) else { break 'pipe };
         let _ = up.set_nodelay(true);
         let _ = client.set_nodelay(true);
-        let _ = client.set_read_timeout(None);
-        let _ = client.set_write_timeout(None);
+        let _ = client.set_write_timeout(Some(STALL));
+        let _ = up.set_write_timeout(Some(STALL));
         let mut head = Vec::with_capacity(1024);
         head.extend_from_slice(req.method.as_bytes());
         head.push(b' ');
@@ -930,61 +1177,87 @@ fn tunnel(mut client: TcpStream, req: Req) {
         let (Ok(mut client_r), Ok(mut up_w)) = (client.try_clone(), up.try_clone()) else { break 'pipe };
         let (Ok(client_x), Ok(up_x)) = (client.try_clone(), up.try_clone()) else { break 'pipe };
         // device -> sing-box
-        let feeder = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+        let _ = client_r.set_read_timeout(Some(TICK));
+        let last_f = last.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let fed = spawn_thread("tunnel-up", 64 * 1024, move || {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match client_r.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => if up_w.write_all(&buf[..n]).is_err() { break },
+                    Ok(0) => break,
+                    Ok(n) => {
+                        last_f.store(now_ms(), Ordering::Relaxed);
+                        if up_w.write_all(&buf[..n]).is_err() { break }
+                    }
+                    Err(e) if timed_out(&e) => if idle(&last_f) { break },
+                    Err(_) => break,
                 }
             }
             let _ = up_w.shutdown(Shutdown::Both);
             let _ = client_r.shutdown(Shutdown::Both);
+            let _ = done_tx.send(());
         });
+        if !fed { break 'pipe; }
         // sing-box -> device. Watch what sing-box sends: the 101 answer's headers, then
         // (proof) anything after them.
         let mut buf = vec![0u8; 16 * 1024];
         let mut seen: Option<Vec<u8>> = Some(Vec::new());
         loop {
-            if !proven {
+            let wait = if proven { TICK } else {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() { break; }
-                let _ = up.set_read_timeout(Some(left));
-            }
-            let n = match up.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+                left.min(TICK)
+            };
+            let _ = up.set_read_timeout(Some(wait));
+            let n = match up.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if timed_out(&e) => { if proven && idle(&last) { break; } continue; }
+                Err(_) => break,
+            };
+            last.store(now_ms(), Ordering::Relaxed);
             if client.write_all(&buf[..n]).is_err() { break; }
             if let Some(sn) = seen.as_mut() {
                 sn.extend_from_slice(&buf[..n]);
-                let end = find(sn, b"\r\n\r\n");
-                let decided = match end { Some(e) => sn.len() > e + 4, None => sn.len() > 16_384 };
-                if decided {
-                    seen = None;
-                    if end.is_none() { break; }
-                    let mut t = lock(&a.tunnels);
-                    unpend(&mut t);
-                    t.open += 1;
-                    proven = true;
-                    drop(t);
-                    let _ = up.set_read_timeout(None);
+                match proof(sn) {
+                    Proof::Waiting => {}
+                    // Passed on, never counted; the PROVE_MS deadline still ends it.
+                    Proof::Refused => seen = None,
+                    Proof::Proven => {
+                        seen = None;
+                        let mut t = lock(&a.tunnels);
+                        unpend(&mut t);
+                        t.open += 1;
+                        proven = true;
+                    }
                 }
             }
         }
         let _ = up_x.shutdown(Shutdown::Both);
         let _ = client_x.shutdown(Shutdown::Both);
-        if let Ok(f) = feeder { let _ = f.join(); }
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
     }
     let _ = client.shutdown(Shutdown::Both);
     let mut t = lock(&a.tunnels);
     if proven { t.open = t.open.saturating_sub(1); } else { unpend(&mut t); }
 }
 
+const MAX_CONNS: usize = 512;   // far more than the page and 192 tunnels need
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 static CONNS: AtomicUsize = AtomicUsize::new(0);
+
+// One counted connection; released however the thread ends (or if it never starts).
+struct ConnSlot;
+impl Drop for ConnSlot {
+    fn drop(&mut self) { CONNS.fetch_sub(1, Ordering::Relaxed); }
+}
 
 fn handle_conn(mut s: TcpStream) {
     let _ = s.set_nodelay(true);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
-    let req = match read_request(&mut s) {
+    // Headers and body must arrive within REQUEST_DEADLINE in all.
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let req = match read_request(&mut s, deadline) {
         Ok(r) => r,
         Err(0) => return,
         Err(code) => {
@@ -994,7 +1267,7 @@ fn handle_conn(mut s: TcpStream) {
     };
     if req.method == "CONNECT" { return; }
     if req.is_upgrade() { return tunnel(s, req); }
-    let resp = route(&mut s, &req);
+    let resp = route(&mut s, &req, deadline);
     write_resp(&mut s, &resp, req.method == "HEAD");
     linger(&mut s);
 }
@@ -1004,10 +1277,14 @@ fn handle_conn(mut s: TcpStream) {
 // WARP app makes on first launch: send a fresh X25519 public key, get back the WireGuard
 // peer, our tunnel addresses and the 3-byte "reserved" client id. The private key never
 // leaves this PC. The key pair comes from the pinned sing-box, the HTTPS call from curl.exe.
-fn register(paths: &Paths, pinned: &[(String, String)], verified: &Mutex<HashMap<String, String>>) -> Result<Value, String> {
+// The account token in the answer is not kept: nothing here uses it.
+fn register(paths: &Paths, pinned: &[(String, String)]) -> Result<Value, String> {
     let sb = join(&paths.bin, "sing-box.exe");
-    if !binary_ok(paths, pinned, verified, &sb) { return Err("sing-box failed its integrity check".into()); }
-    let k = probe::run(&sb, &["generate".to_string(), "wg-keypair".to_string()], Duration::from_secs(15));
+    let guard = verify_binary(paths, pinned, &sb)?;
+    let mut cmd = Command::new(&sb);
+    cmd.args(["generate", "wg-keypair"]);
+    let k = probe::run_cmd(cmd, Duration::from_secs(15));
+    drop(guard);
     let grab = |name: &str| k.out.lines().find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_string()));
     let (Some(private), Some(public)) = (grab("PrivateKey:"), grab("PublicKey:")) else { return Err(format!("could not make a WireGuard key pair: {}", k.err)) };
     let body = json!({ "key": public, "install_id": "", "fcm_token": "", "tos": now_iso(), "model": "PC", "serial_number": "", "locale": "en_US" }).to_string();
@@ -1027,7 +1304,6 @@ fn register(paths: &Paths, pinned: &[(String, String)], verified: &Mutex<HashMap
     let reserved: Vec<u8> = id_bytes.into_iter().take(3).collect();
     let mut w = Map::new();
     if let Some(v) = j.get("id") { w.insert("id".into(), v.clone()); }
-    if let Some(v) = j.get("token") { w.insert("token".into(), v.clone()); }
     w.insert("private_key".into(), Value::from(private));
     w.insert("peer_public_key".into(), peer["public_key"].clone());
     let endpoint = peer.get("endpoint").and_then(|e| e.get("host")).filter(|h| truthy(Some(h))).cloned()
@@ -1042,9 +1318,39 @@ fn register(paths: &Paths, pinned: &[(String, String)], verified: &Mutex<HashMap
 }
 
 // ------------------------------------------------------------------- main ----
+// Ends the sing-box and Tor that an earlier run of this copy recorded in children.pids. With the
+// job object that only happens if the job could not be made; a test copy has its own data
+// folder, so it never touches the live panel's processes.
+fn end_leftovers(paths: &Paths) {
+    let Ok(text) = fs::read_to_string(paths.children()) else { return };
+    for line in text.lines() {
+        let Some((pid, exe)) = line.split_once('\t') else { continue };
+        let Ok(pid) = pid.trim().parse::<u32>() else { continue };
+        if exe.starts_with(&format!("{}\\", paths.bin)) { end_leftover(pid, exe.trim()); }
+    }
+    let _ = fs::remove_file(paths.children());
+}
+
+// remote-test.json holds a UUID and the secret path; a run that died mid-test left it behind.
+fn remove_remote_test_leftovers(paths: &Paths) {
+    let _ = fs::remove_file(paths.remote_test());
+    if let Ok(dir) = fs::read_dir(&paths.data) {
+        for e in dir.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with("remote-test.json.") && n.ends_with(".tmp") { let _ = fs::remove_file(e.path()); }
+        }
+    }
+}
+
 fn main() {
-    let ports = Ports::load();
-    let paths = Paths::load();
+    let (ports, test) = match Ports::load() {
+        Ok(x) => x,
+        Err(e) => { util::init_log(join(&Paths::live_data(), "server.log")); log!("test copy refused: {e}"); std::process::exit(2); }
+    };
+    let paths = match Paths::load(test) {
+        Ok(p) => p,
+        Err(e) => { util::init_log(join(&Paths::live_data(), "server.log")); log!("test copy refused: {e}"); std::process::exit(2); }
+    };
     let _ = fs::create_dir_all(join(&paths.data, "tor-data"));
     util::init_log(join(&paths.data, "server.log"));
 
@@ -1053,13 +1359,24 @@ fn main() {
         Ok(l) => l,
         Err(e) => { log!("cannot listen on 127.0.0.1:{}: {e}; exiting", ports.ui); std::process::exit(1); }
     };
+    // Leftovers from a run that died without cleaning up would hold the ports.
+    end_leftovers(&paths);
+    remove_remote_test_leftovers(&paths);
 
     let pinned = read_manifest(&paths);
-    let verified = Mutex::new(HashMap::new());
-    let mut state = config::load_state(&paths);
+    // A state.json that can't be read is never replaced: that would hand out new links, a new
+    // path and a new WARP key, and lock every device out. Stop instead and say why; the task
+    // tries again every minute, so a file held for a moment recovers on its own.
+    let mut state = match config::load_state(&paths) {
+        Ok(s) => s,
+        Err(e) => {
+            log!("STATE: {e}. Not starting, so the keys, links and path in it are kept. Fix or restore the file (or move it away to start fresh), then the task starts the panel again.");
+            std::process::exit(1);
+        }
+    };
     if !truthy(state.get("warp")) {
         log!("registering an anonymous WARP device");
-        match register(&paths, &pinned, &verified) {
+        match register(&paths, &pinned) {
             Ok(w) => { state.insert("warp".into(), w); }
             Err(e) => { log!("WARP registration failed: {e}; exiting"); std::process::exit(1); }
         }
@@ -1073,11 +1390,8 @@ fn main() {
         _ => Map::new(),
     };
 
-    // Leftovers from a run that died without cleaning up would hold the ports.
-    let _ = Command::new("powershell.exe").args(["-NoProfile", "-Command",
-        &format!("Get-Process sing-box,tor -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '{}\\*' }} | Stop-Process -Force", paths.bin)])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).status();
-
+    let job = make_job();
+    if job.is_none() { log!("could not make a kill-on-close job: {}; children.pids still covers leftovers", std::io::Error::last_os_error()); }
     let helpers_dir = format!("{}\\tor\\pluggable_transports", paths.bin);
     let tor_helpers: Vec<String> = pinned.iter().map(|(f, _)| f.clone()).filter(|f| f.starts_with(&helpers_dir)).collect();
     let device: String = state.get("warp").and_then(|w| w.get("id")).and_then(Value::as_str).unwrap_or("").chars().take(8).collect();
@@ -1089,21 +1403,55 @@ fn main() {
         ports, paths, state: Mutex::new(state), results: Mutex::new(results),
         procs: [Proc::new("sing-box"), Proc::new("tor")],
         tor_progress: AtomicU32::new(0), testing: AtomicBool::new(false), tunnels: Mutex::new(Tunnels::default()), mutate: Mutex::new(()),
-        started: Instant::now(), pinned, verified, tor_helpers,
+        started: Instant::now(), pinned, tor_helpers, job,
     });
-    std::thread::spawn(move || supervise(0, sb_exe, sb_args, sb_log));
-    std::thread::spawn(move || supervise(1, tor_exe, tor_args, tor_log));
-    std::thread::spawn(scheduler);
-    log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026})");
+    let started = spawn_thread("supervise-sing-box", 256 * 1024, move || supervise(0, sb_exe, sb_args, sb_log))
+        && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
+        && spawn_thread("scheduler", 256 * 1024, scheduler);
+    if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
+    log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });
 
     for conn in listener.incoming() {
-        let Ok(s) = conn else { continue };
-        if CONNS.load(Ordering::Relaxed) >= 512 { continue; }   // dropped: far more than the page and 192 tunnels need
-        CONNS.fetch_add(1, Ordering::Relaxed);
-        let spawned = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-            handle_conn(s);
+        let Ok(mut s) = conn else { continue };
+        if CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
             CONNS.fetch_sub(1, Ordering::Relaxed);
-        });
-        if spawned.is_err() { CONNS.fetch_sub(1, Ordering::Relaxed); }
+            // Say so instead of dropping it silently; a small write to a new socket never blocks.
+            let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+            let _ = s.shutdown(Shutdown::Write);
+            continue;
+        }
+        let slot = ConnSlot;
+        spawn_thread("conn", 256 * 1024, move || { let _slot = slot; handle_conn(s); });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_is_proven_only_by_101_and_more() {
+        assert_eq!(proof(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"), Proof::Waiting);
+        assert_eq!(proof(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x82\x02ab"), Proof::Proven);
+        assert_eq!(proof(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 5\r\n\r\nnope!"), Proof::Refused);
+        assert_eq!(proof(b"HTTP/1.1 404 Not Found\r\n\r\n"), Proof::Refused);
+        assert_eq!(proof(b"HTTP/1.1 1010 x\r\n\r\nzz"), Proof::Refused);
+        assert_eq!(proof(b"HTTP/1.1 101"), Proof::Waiting);
+        assert_eq!(proof(&vec![b'a'; 20_000]), Proof::Refused);
+    }
+
+    #[test]
+    fn paths_resolve_like_the_url_parser() {
+        assert_eq!(path_of(b"/api/state?x=1").as_deref(), Some("/api/state"));
+        assert_eq!(path_of(b"/a/../api/state").as_deref(), Some("/api/state"));
+        assert_eq!(path_of(b"/a/%2e%2e/b").as_deref(), Some("/b"));
+        assert_eq!(path_of(b"http://x/t/abc").as_deref(), Some("/t/abc"));
+        assert_eq!(path_of(b"\\healthz").as_deref(), Some("/healthz"));
+    }
+
+    #[test]
+    fn the_job_struct_has_the_windows_size() {
+        assert_eq!(std::mem::size_of::<ExtendedLimit>(), if cfg!(target_pointer_width = "64") { 144 } else { 112 });
     }
 }
