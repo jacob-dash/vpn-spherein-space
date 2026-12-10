@@ -1,0 +1,60 @@
+[Unit]
+Description=sphere-vpn: WARP + Tor exits for vpn.spherein.space (panel 127.0.0.1:8850)
+Documentation=https://github.com/jacob-dash/vpn-spherein-space/blob/master/deploy/linux/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sphere-vpn
+Group=sphere
+# Defaults; /etc/sphere/vpn.env overrides any of them.
+Environment=SPHERE_VPN_ROOT=/opt/sphere/vpn SPHERE_VPN_BIN=/opt/sphere/vpn/bin SPHERE_VPN_DATA=/var/lib/sphere/vpn
+EnvironmentFile=/etc/sphere/vpn.env
+ExecStart=/opt/sphere/vpn/dist/sphere-vpn
+WorkingDirectory=/var/lib/sphere/vpn
+# 1: a start-up failure (unreadable state.json, port taken, WARP registration failed): try again.
+# 2: a refused configuration (bad test ports, bad SPHERE_VPN_BIND): retrying cannot help.
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=2
+# sing-box and Tor are in this unit's cgroup too: a stop ends all three.
+KillMode=control-group
+TimeoutStopSec=15
+# state.json holds every secret (WARP key, UUIDs, websocket path, controller secret).
+UMask=0077
+StateDirectory=sphere/vpn
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/sphere/vpn -/var/lib/sphere/vpn-open
+# 512 connections, each tunnel holds six descriptors, plus sing-box's own.
+LimitNOFILE=16384
+
+# No capabilities: everything listens on 127.0.0.1 above 1024, WARP is a userspace WireGuard
+# endpoint in sing-box (no TUN device, no routes, no firewall rules).
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
