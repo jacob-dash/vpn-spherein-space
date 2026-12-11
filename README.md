@@ -1,132 +1,326 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <img src="assets/icon.svg" width="96" height="96" alt="">
+</p>
 
-# vpn.spherein.space
+<h1 align="center">vpn.spherein.space</h1>
 
-A private VPN/proxy for your devices with free, account-free exits, run from this PC
-and reached from anywhere through the existing Cloudflare tunnel. No ports are opened
-on the router.
+<p align="center">
+  A private VPN and proxy for your own devices, with free exits that need no account (Cloudflare WARP and Tor), run on a home Windows PC and reached through a Cloudflare tunnel. No router ports are opened.
+</p>
 
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/server-Rust-b7410e">
+  <img alt="Node.js fallback" src="https://img.shields.io/badge/fallback-Node.js%2020%2B-417e38">
+  <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-0078d4">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+</p>
+
+The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [Tor](https://www.torproject.org/) and keeps them running. It serves a small control page and passes one secret WebSocket path through to sing-box's VLESS inbound. Phones and laptops connect with any VLESS client (Hiddify, v2rayN, v2rayNG, Streisand). The panel sits behind the [sphere-auth gateway](https://github.com/jacob-dash/auth-spherein-space), so only the owner, signed in with a security key, can see the page or the connection links.
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Exits](#exits)
+- [Using it](#using-it)
+- [Security model](#security-model)
+- [Requirements](#requirements)
+- [Build and run](#build-and-run)
+- [Configuration](#configuration)
+- [HTTP API](#http-api)
+- [Deployment](#deployment)
+- [Operations](#operations)
+- [Binary integrity](#binary-integrity)
+- [Project layout](#project-layout)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
+## Features
+
+**Exits**
+- Cloudflare WARP over WireGuard, registered anonymously on first start (the same call the WARP app makes on first launch).
+- Tor, with its guard connection made through WARP, so neither the ISP nor the guard sees the home address.
+- Direct, used as the baseline in tests.
+- One default exit, chosen on the page and switched live through sing-box's selectors.
+
+**Devices**
+- Three connection profiles, each with its own VLESS UUID: *Default exit* (follows the page), *Cloudflare WARP* and *Tor (over WARP)*.
+- Copy a `vless://` link or scan its QR code.
+- **Replace links** issues new UUIDs and a new WebSocket path in one step.
+
+**On the PC itself**
+- `127.0.0.1:2080` is an HTTP + SOCKS5 proxy on the default exit; `2081` is WARP only, `2082` is Tor only, `2083` is Direct.
+
+**Checks and supervision**
+- Exit tests at start and every 30 minutes: exit IP, country, WARP and Tor confirmation, response time and download speed. A remote test goes the whole way a phone does.
+- sing-box and Tor restart with a backoff if they crash. They run in a kill-on-close job, so they end when the panel ends.
+- Every binary is checked against pinned SHA-256 hashes before it starts ([Binary integrity](#binary-integrity)).
+- `GET /healthz` reports process and exit health as JSON.
+
+**Footprint**
+- The Rust server uses about 2 MB of memory, against 59 MB for the Node version. sing-box 1.14.8 uses about 58 MB even with an empty config.
+
+## How it works
+
+```mermaid
+flowchart LR
+    dev["Phone / PC<br/>(Hiddify, v2rayN, ...)"] -- "TLS, WebSocket" --> cf["Cloudflare edge"]
+    cf --> cfd["cloudflared<br/>(tunnel)"]
+    cfd --> gw["sphere-auth gateway<br/>mode: enforce"]
+    gw -- "secret WS path<br/>(passes unsigned)" --> panel["sphere-vpn<br/>127.0.0.1:8850"]
+    gw -- "page + /api<br/>(X-Sphere-Auth)" --> panel
+    panel -- "pipe" --> vless["sing-box VLESS<br/>127.0.0.1:8851"]
+    vless --> warp["WARP<br/>(WireGuard)"]
+    vless --> tor["Tor"]
+    vless --> direct["Direct"]
+    tor -- "guard via WARP" --> warp
+    warp --> net(("Internet"))
+    tor --> tornet(("Tor network"))
+    direct --> net
 ```
-phone/PC (Hiddify, v2rayN…) ─TLS─► Cloudflare ─► cloudflared ─► sphere-auth :8700 ─► sphere-vpn :8850
-                                                                  │ enforce            ├ <secret ws path> ─► sing-box VLESS :8851 ─┬► WARP (WireGuard)
-                                                                  │ (only the ws path  │                                          ├► Tor ─► (through WARP) ─► Tor network
-                                                                  │  passes unsigned)  └ control page + /api (X-Sphere-Auth)      └► direct
-```
+
+1. A device opens a TLS WebSocket to `vpn.spherein.space:443`. Cloudflare passes it through the tunnel to the gateway.
+2. The gateway lets the secret WebSocket path through without a sign-in. It reads that path from `gateway-open.json`, which the panel writes (the gateway's `openFile` setting), so the path never sits in a repository. Every other path needs an owner session, and the gateway adds a signed `X-Sphere-Auth` assertion.
+3. The panel compares the path in constant time and pipes the connection, untouched, to sing-box's VLESS inbound. The VLESS UUID is what actually admits a device. The secret path only keeps scanners out.
+4. sing-box routes by profile and default exit. Tor's SOCKS port is one of sing-box's outbounds, and Tor reaches its guard through sing-box's WARP-only SOCKS port.
 
 ## Exits
 
-| Exit | What it is | Login? |
+| Exit | What it is | Login |
 | --- | --- | --- |
-| **Cloudflare WARP** | WireGuard to Cloudflare's network, anonymous device registration (same call the WARP app makes on first launch). Fast; hides traffic from your network/ISP. Sites see a Cloudflare IP. | none |
-| **Tor** | Tor Expert Bundle, its guard connection made **through WARP**, so your ISP only sees Cloudflare and the guard never sees your home IP. Hostnames are resolved by the Tor exit (no DNS leak). | none |
-| **Direct** | Your own connection; the test baseline. | — |
+| **Cloudflare WARP** | WireGuard to Cloudflare's network, with an anonymous device registration. Fast, and it hides traffic from your network and ISP. Sites see a Cloudflare address. | none |
+| **Tor** | Tor Expert Bundle. Its guard connection goes **through WARP**, so your ISP sees only Cloudflare and the guard never sees your home address. Hostnames are resolved by the Tor exit, so there is no DNS leak. | none |
+| **Direct** | Your own connection, used as the test baseline. | none |
 
-DNS for WARP/Direct traffic goes over DNS-over-HTTPS to 1.1.1.1 *through WARP*. Remote
-clients can't reach this PC or the home LAN: private, loopback, link-local and CGNAT
-addresses are rejected, both as typed and after resolving a hostname (so a public name
-pointing at `127.0.0.1` doesn't get through). The *Tor* profile hands hostnames to Tor
-unresolved; the *Default exit* profile resolves them first (over DoH through WARP), even
-while Tor is the default.
+### Routing rules
 
-UDP from remote devices never uses the Direct exit. sing-box picks a UDP association's
-route from its first packet, and later packets in the same association can name any
-address, so through Direct a device could reach this PC or the LAN. Remote UDP goes
-through WARP instead (on the *Default exit* profile it is sent to Tor, and so fails,
-while Tor is the default), and the *Tor* profile refuses UDP outright, since Tor can't
-carry it.
-
-The proxies for this PC (`127.0.0.1:2080-2083`) never reach this PC's own loopback, neither by
-a typed address nor by a name that resolves to one: names are resolved over DoH through WARP
-and checked again (the Tor-only proxy hands names to Tor unresolved).
-
-## Security model
-
-- The control page and `/api` only answer requests the gateway signed for a signed-in
-  owner (`X-Sphere-Auth`). Guest links are refused, and the `Host` header is never trusted,
-  so nothing local can skip the sign-in by talking to `127.0.0.1:8850` directly.
-- The page, the connection links (`/api/links`) and every change need a session made with the
-  security key (`hwk`), checked here as well as at the gateway. Any other owner session, such
-  as an api.spherein.space key, may only read `/api/state`, which never contains the links.
-  The page fetches the links only when it needs them (`linksId` in the status says when they
-  changed) and stops polling while its tab is hidden.
-- **Replace links** issues new UUIDs *and* a new websocket path.
-- Errors are answered with a fixed message; the details go to `server.log`.
-- The websocket path lives only in `%LOCALAPPDATA%\sphere-vpn\`. The gateway reads it from
-  `gateway-open.json` (its `openFile` setting), never from a repo.
+- **DNS.** Lookups for WARP and Direct traffic use DNS-over-HTTPS to `1.1.1.1`, sent through WARP. Tor traffic is never resolved locally.
+- **No way back home.** Remote clients cannot reach this PC or the home LAN. Private, loopback, link-local, CGNAT, "this network", multicast and IPv4-mapped IPv6 addresses are rejected, both as typed and after a hostname is resolved, so a public name that points at `127.0.0.1` does not get through.
+- **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first (over DoH through WARP), even while Tor is the default.
+- **UDP never uses Direct for remote devices.** sing-box picks a UDP association's route from its first packet, and later packets in the same association can name any address. Through Direct, a device could reach this PC or the LAN. Remote UDP therefore goes through WARP. On the *Default exit* profile it is sent to Tor while Tor is the default, so it fails, because Tor cannot carry UDP. The *Tor* profile refuses UDP outright.
+- **Local proxies never loop back.** The proxies on `127.0.0.1:2080-2083` refuse `localhost` and loopback destinations, both typed and resolved. Names are resolved over DoH through WARP and checked again; the Tor-only proxy passes names to Tor unresolved.
+- **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. A switch to a more private exit closes the connections still leaving through a less private one.
 
 ## Using it
 
-1. Sign in at `https://vpn.spherein.space` (the portal at auth.spherein.space).
-2. Under **Devices**, copy a link or scan its QR code into **Hiddify** (all
-   platforms), **v2rayN** (Windows), **v2rayNG** (Android) or **Streisand** (iOS) and turn
-   on VPN/TUN mode.
-   - *Default exit* follows the exit chosen on the page; *WARP* and *Tor* are fixed.
-3. On this PC: `127.0.0.1:2080` is an HTTP + SOCKS5 proxy on the default exit;
-   `127.0.0.1:2081` is WARP only, `127.0.0.1:2082` is Tor only.
+1. Sign in at `https://vpn.spherein.space` through the gateway's portal.
+2. Under **Devices**, copy a link or scan its QR code into **Hiddify** (all platforms), **v2rayN** (Windows), **v2rayNG** (Android) or **Streisand** (iOS), then turn on VPN/TUN mode.
+   - *Default exit* follows the exit chosen on the page. *WARP* and *Tor* are fixed.
+3. On the PC itself, point programs at `127.0.0.1:2080` (default exit), `2081` (WARP), `2082` (Tor) or `2083` (Direct).
 
-The page tests every exit (exit IP, country, WARP/Tor confirmation, response time,
-download speed from a 5 MB file, 1 MB through Tor) at start and every 30 minutes, plus a full remote-path test that
-connects through `vpn.spherein.space:443` like a phone does. Remote speed is limited by
-the home connection's **upload**, since everything a remote device downloads leaves
-the house upstream.
+The page tests every exit (exit IP, country, WARP/Tor confirmation, response time, download speed from a 5 MB file, 1 MB through Tor) at start and every 30 minutes. It also runs a full remote-path test: a throwaway sing-box client connects through `vpn.spherein.space:443` with the *Default exit* profile, as a phone does. Remote speed is limited by the home connection's **upload**, because everything a remote device downloads leaves the house upstream.
 
-Each link carries its own UUID, and that UUID is what lets a device in. The websocket path
-only keeps scanners out. **Replace links** issues new UUIDs.
+The page also shows the processes (running since, restarts, last exit, blocked), traffic counters, the WARP endpoint, and a button that asks Tor for new circuits.
 
-## Running it
+## Security model
 
-| | |
+- **Gateway assertion only.** The control page and `/api` answer only requests that the gateway signed for the owner (`X-Sphere-Auth`, an Ed25519 v2 assertion checked against the gateway's public key, pinned to this host name). The `Host` header alone is never trusted, so nothing local can skip the sign-in by talking to `127.0.0.1:8850`. Without the key file, nobody is signed in.
+- **Owner allowlist.** The assertion's `sub` must be one of the owner ids (`SPHERE_OWNER_IDS`, or `allowedGithubIds` in the gateway's `sphere.config.json`). If no ids can be read, every signed-in request is refused, and the panel logs this once.
+- **Guests are refused.** Guest links never reach the page.
+- **Security key for anything sensitive.** The page, the connection links (`/api/links`) and every change need a session made with a security key (`amr` contains `hwk`). This is checked here as well as at the gateway. Any other owner session, such as an API key from the gateway, may read only `/api/state`, which never contains links. The page fetches links only when it needs them (`linksId` in the status says when they changed), and it stops polling while its tab is hidden.
+- **Cross-site requests.** POSTs must be `application/json`, and a foreign `Origin` is refused.
+- **Fixed error text.** Errors are answered with a fixed message. The details go to `server.log`.
+- **Secrets stay out of the repo.** The WARP key, UUIDs, WebSocket path and sing-box controller secret live only in `state.json` in the data folder. The unused WARP account token is not kept.
+- **State is never silently replaced.** If `state.json` exists but cannot be read or parsed, the panel logs a `STATE:` line and exits instead of minting new links. The scheduled task tries again every minute.
+- **Response headers.** `Content-Security-Policy` (`default-src 'none'`, scripts and styles from self only, `frame-ancestors 'none'`), `nosniff`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`. `/api` answers are `no-store`.
+
+### Tunnel and request limits
+
+| Limit | Value |
 | --- | --- |
-| Service | scheduled task **SphereVPN** (`scripts/install-task.ps1`) runs `dist\sphere-vpn.exe`, the Rust port of `src/server.js` in `rust/` (about 2 MB of memory instead of Node's 59 MB). It starts and restarts sing-box and Tor itself. Build: `cargo build --release --manifest-path rust\Cargo.toml`, then copy `rust\target\release\sphere-vpn.exe` to `dist\`. The Node panel still works: `install-task.ps1 -Node` (hidden via `scripts/sphere-vpn-hidden.vbs`). A change to `src/` must be made in `rust/src/` too |
-| Binaries | `%LOCALAPPDATA%\sphere-vpn\bin`: sing-box 1.14.8 (sha256 checked against the GitHub release), Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key). Pinned in `bin.sha256`, see below |
-| Data | `%LOCALAPPDATA%\sphere-vpn\`: `state.json` (WARP key, UUIDs, ws path, API secret: **private**), `results.json`, generated `sing-box.json` and `torrc`, `server.log`, `sing-box.log`, `tor.log`, `children.pids`. A `state.json` that exists but can't be read or parsed is never replaced: the panel logs a `STATE:` line and exits (the task retries every minute), so a damaged file can't silently hand out new links |
-| Gateway | `vpn.spherein.space` in sphere-auth's `sphere.config.json`: `enforce`, `"openFile": "%LOCALAPPDATA%\\sphere-vpn\\gateway-open.json"` (written by this service on every save) |
-| Tunnel | the shared script in auth-spherein-space: `npm run tunnel-add -- vpn.spherein.space` there adds one ingress rule and the DNS record, probes every other host before and after, and puts the ingress back if anything gets worse (`--dry-run` only looks); `node scripts/tunnel-add.mjs remove vpn.spherein.space` undoes it. Credentials come from Nova's config.json or the `CLOUDFLARE_*` variables |
-| Status | `GET /healthz` (no sign-in needed locally; JSON with process and exit health) |
-| Test copy | `SPHERE_VPN_TEST_PORTS` (nine ports, none of the live ones) **and** `SPHERE_VPN_DATA` (its own folder) are both required, else it exits with code 2. `SPHERE_VPN_BIN` may point at the live `bin` folder (only read and run), `SPHERE_VPN_ROOT` at this repo. It never touches the live panel's files or processes |
+| Headers and body of one request | 30 s in all, else 408 |
+| Request body | 10,000 bytes, else 413 |
+| Open connections | 512, then new ones get 503 |
+| Counted ("proven") tunnels | 64 |
+| Pending tunnels | 128 in all, 16 per visitor address (from `X-Forwarded-For`, which the gateway sets from `CF-Connecting-IP`) |
+| Pending tunnel lifetime | dropped 10 s after the upgrade unless proven |
+| Proven tunnel idle timeout | 30 minutes with no bytes either way; 5 minutes if the other side stops reading |
 
-Restart: stop the process listening on 127.0.0.1:8850 (its sing-box and Tor are in a
-kill-on-close job and end with it), wait for the task to finish, then start the task (`schtasks /End` alone leaves it running, and
-`schtasks /Run` straight after a kill is dropped). A restart also restarts sing-box and Tor,
-so connected devices drop for a few seconds.
+A tunnel counts as proven once sing-box has answered `101 Switching Protocols` and then sent data, which happens only after a VLESS request with a valid UUID. Any other answer is passed on but never counted.
 
-Logs are capped: `server.log` becomes `server.log.1` past 1 MB; `sing-box.log` and `tor.log`
-are moved to `.1` past 2 MB, when their process starts and every 30 minutes while it runs.
-The Rust panel serves the page's own files with an ETag and `Cache-Control: private, no-cache`,
-so a signed-in browser gets a 304 for them; `/api` answers stay `no-store`.
+## Requirements
 
-A request's headers and body must arrive within 30 s in all (else 408); past 512 open
-connections new ones get a 503. The tunnel counts a connection once sing-box has answered
-101 and then sent data (which takes a valid UUID); any other answer is passed on but never
-counted. At most 64 counted tunnels and 128 pending ones (16 per visitor address); a pending
-one is dropped 10 s after the upgrade, a counted one after 30 minutes with no bytes either way.
-A crashed sing-box or Tor restarts with a backoff that resets after a minute of uptime. sing-box,
-Tor and the remote-test client run in a kill-on-close job, so they end with the panel however it
-ends; `children.pids` lets the next start end any that survived anyway (by PID and exe path).
+- **Windows.** The server uses Windows job objects, hidden child processes and the system `curl.exe` for the exit tests.
+- **Rust** (stable, edition 2021) to build the main server. Its only dependencies are `ring`, `base64`, `serde` and `serde_json`.
+- **Node.js 20 or later**, only for the fallback panel in `src/`.
+- **sing-box** and **Tor Expert Bundle** binaries in the `bin` folder (see [Binary integrity](#binary-integrity)). The versions in use are sing-box 1.14.8 (SHA-256 checked against the GitHub release) and Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key).
+- A **Cloudflare tunnel** and the **sphere-auth gateway** in front of it, for access from outside.
 
-Switching the default exit changes the two selectors in a safe order (UDP first when moving to
-Tor, TCP first when leaving it) and undoes the first if the second fails. A switch to a more
-private exit closes the connections still leaving through a less private one.
+## Build and run
+
+```powershell
+# Build the Rust server and put it where the task expects it
+cargo build --release --manifest-path rust\Cargo.toml
+copy rust\target\release\sphere-vpn.exe dist\
+
+# Run the tests
+cargo test --manifest-path rust\Cargo.toml
+
+# Run it in the foreground (normally the scheduled task starts it)
+dist\sphere-vpn.exe
+```
+
+The server binds `127.0.0.1:8850` first. If another copy already holds the port, it exits with code 1 and leaves that copy's sing-box and Tor alone. On the first start it registers a WARP device, writes `state.json`, `gateway-open.json`, `sing-box.json` and `torrc`, then starts sing-box and Tor.
+
+The Node fallback is the original implementation and works on the same data:
+
+```powershell
+npm start            # node src/server.js
+```
+
+> [!IMPORTANT]
+> `rust/` is a port of `src/`, and both are kept. A change to `src/` must also be made in `rust/src/`. For the same `state.json`, the Rust server writes the same bytes.
+
+### A test copy beside the live one
+
+A second copy can run next to the live panel without touching its files or processes:
+
+```powershell
+$env:SPHERE_VPN_TEST_PORTS = "18850,18851,12080,12081,12082,12083,19052,19053,19095"
+$env:SPHERE_VPN_DATA = "C:\temp\vpn-test"
+$env:SPHERE_VPN_BIN = "<live data folder>\bin"   # optional: only read and run
+dist\sphere-vpn.exe
+```
+
+`SPHERE_VPN_TEST_PORTS` and `SPHERE_VPN_DATA` are both required. Without them, or with any live port in the list, the copy exits with code 2.
+
+## Configuration
+
+Everything is set by environment variables. Nothing secret is read from the repository.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SPHERE_VPN_DATA` | `%LOCALAPPDATA%\sphere-vpn` | Data folder: state, results, generated configs, logs. |
+| `SPHERE_VPN_BIN` | `<data>\bin` | Folder that holds `sing-box.exe` and `tor\tor.exe`. |
+| `SPHERE_VPN_ROOT` | the folder above the exe (`dist\..`) | Repository root, for `public\` and `bin.sha256`. |
+| `SPHERE_VPN_TEST_PORTS` | unset (live ports) | Nine ports for a test copy, in this order: ui, vless, local, warp, tor, direct, tor-socks, tor-control, api. |
+| `SPHERE_VPN_LOG_CAP` | `1048576` | Size in bytes at which `server.log` rotates. sing-box and Tor logs rotate at twice this. |
+| `SPHERE_AUTH_PUBLIC_KEY_FILE` | `%LOCALAPPDATA%\sphere-auth\signing.pub` | The gateway's Ed25519 public key (PEM). Re-read when the file changes. |
+| `SPHERE_OWNER_IDS` | unset | Owner GitHub user ids, separated by commas or spaces. Takes precedence over the gateway config. |
+| `SPHERE_AUTH_DIR` | unset | Folder holding the gateway's `sphere.config.json` (for `allowedGithubIds`). Without it, the panel looks for `auth-spherein-space\sphere.config.json` in a folder above the exe. |
+
+### Ports
+
+| Port | What | Reachable from |
+| --- | --- | --- |
+| 8850 | The panel: page, `/api`, `/healthz`, the tunnel path | loopback (the gateway) |
+| 8851 | sing-box VLESS-over-WebSocket inbound | loopback, through the panel only |
+| 2080 | HTTP + SOCKS5 proxy, default exit | loopback |
+| 2081 | SOCKS5, WARP only (also Tor's upstream and the WARP test) | loopback |
+| 2082 | SOCKS5, Tor only | loopback |
+| 2083 | SOCKS5, Direct only (test baseline) | loopback |
+| 9052 / 9053 | Tor SOCKS / control port (cookie auth) | loopback |
+| 9095 | sing-box Clash API (secret) | loopback |
+
+### Data folder
+
+| File | Contents |
+| --- | --- |
+| `state.json` | WARP key, VLESS UUIDs, WebSocket path, sing-box API secret, default exit. **Private.** |
+| `gateway-open.json` | `{"open": ["<ws path>"]}` for the gateway's `openFile`. Rewritten on every save. |
+| `results.json` | Last exit test results. |
+| `sing-box.json`, `torrc` | Generated configs. |
+| `remote-test.json` | Config of the throwaway client used by the remote test. |
+| `server.log`, `sing-box.log`, `tor.log` | Logs (capped, see [Operations](#operations)). |
+| `children.pids` | PIDs and exe paths of sing-box, Tor and the test client, so the next start can end any that survived. |
+| `tor-data\`, `cache.db` | Tor's data directory and sing-box's cache file. |
+
+## HTTP API
+
+All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, every route needs a valid gateway assertion for the owner.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/healthz` | none | `{"ok", "singbox", "tor", "torBootstrap", "warp", "remote"}`. `ok` is false while sing-box or Tor is down, Tor has not bootstrapped, or the last WARP test failed. |
+| `GET` | `/api/state` | any owner session | Status: default exit, health, processes, test results, traffic, profiles (without links), `linksId`. |
+| `GET` | `/api/links` | owner + `hwk` | The three `vless://` links and `linksId`. |
+| `GET` | `/`, `/app.js`, `/style.css`, `/icon.svg`, `/qrcode.js` | owner + `hwk` | The control page. Served with an ETag and `Cache-Control: private, no-cache`. |
+| `POST` | `/api/exit` | owner + `hwk` | `{"exit": "warp" \| "tor" \| "direct"}` sets the default exit. |
+| `POST` | `/api/test` | owner + `hwk` | `{"exit": "all" \| "remote" \| "warp" \| "tor" \| "direct"}` starts tests (202). |
+| `POST` | `/api/tor/newnym` | owner + `hwk` | Asks Tor for new circuits (503 until Tor has bootstrapped). |
+| `POST` | `/api/rotate` | owner + `hwk` | Replace links: new UUIDs and a new WebSocket path. |
+| `GET` (Upgrade) | `/t/<secret>` | VLESS UUID | The tunnel, piped to sing-box. A wrong path is a 404. |
+
+## Deployment
+
+| Part | Setup |
+| --- | --- |
+| **Service** | Scheduled task **SphereVPN**, registered by [`scripts/install-task.ps1`](scripts/install-task.ps1). It starts `dist\sphere-vpn.exe` directly from the repo folder at logon, plus a "start if not running" trigger every minute (`IgnoreNew`). `install-task.ps1 -Node` registers the Node panel instead, started hidden through [`scripts/sphere-vpn-hidden.vbs`](scripts/sphere-vpn-hidden.vbs). `-NoStart` registers without starting. |
+| **Gateway** | A site entry for `vpn.spherein.space` in the gateway's `sphere.config.json`: mode `enforce`, `"requireAmr": ["hwk"]` and `"openFile"` naming `gateway-open.json` in the data folder. |
+| **Tunnel** | One ingress rule and DNS record for the host, pointing at the gateway. The gateway repo's `npm run tunnel-add -- vpn.spherein.space` adds both. It probes every other host before and after, and puts the ingress back if anything gets worse. `--dry-run` only looks, and `node scripts/tunnel-add.mjs remove vpn.spherein.space` undoes it. Credentials come from the `CLOUDFLARE_*` variables described there. |
+| **Health** | `GET /healthz` needs no sign-in locally. |
+
+## Operations
+
+**Restarting.** Stop the process listening on `127.0.0.1:8850`; its sing-box and Tor are in the kill-on-close job and end with it. Wait for the task to finish, then start the task. `schtasks /End` alone leaves the panel running, and a `schtasks /Run` straight after a kill is dropped by `IgnoreNew`. A restart also restarts sing-box and Tor, so connected devices drop for a few seconds.
+
+**Logs.** `server.log` becomes `server.log.1` past 1 MB. `sing-box.log` and `tor.log` move to `.1` past 2 MB, checked when their process starts and every 30 minutes while it runs.
+
+**Crashes.** A crashed sing-box or Tor restarts with a backoff that resets after a minute of uptime. sing-box, Tor and the remote-test client run in a kill-on-close job, so they end with the panel however it ends. `children.pids` lets the next start end any that survived anyway, matched by PID and exe path.
 
 ## Binary integrity
 
-`bin.sha256` lists the SHA-256 of every binary under `%LOCALAPPDATA%\sphere-vpn\bin` that
-runs (sing-box, tor, and the lyrebird and conjure-client transports Tor can launch), by
-path relative to that folder. Before every start of sing-box or Tor (and the remote-test client)
-the server hashes the file through a handle that lets nobody write, rename or delete it, and
-keeps that handle until the process has started, so the checked file is the one that runs. Tor
-starts its transports itself later, so for those the check is the hash alone. This guards against
-a swapped, half-copied or accidentally replaced binary; it is not a defence against someone who
-can already write to this account's files. On a
-mismatch, a missing file or a missing entry it logs a line starting `INTEGRITY:` to
-`server.log`, does not start that process (`/healthz` turns not-ok, the page's process
-list shows it as blocked) and checks again every 5 minutes.
+[`bin.sha256`](bin.sha256) lists the SHA-256 of every binary in the `bin` folder that runs: `sing-box.exe`, `tor/tor.exe`, and the `lyrebird` and `conjure-client` transports Tor can launch, by path relative to that folder.
+
+Before every start of sing-box, Tor or the remote-test client, the server hashes the file through a handle that lets nobody write, rename or delete it, and keeps that handle until the process has started. The file that was checked is therefore the file that runs. Tor starts its transports itself later, so for those the check is the hash alone.
+
+On a mismatch, a missing file or a missing entry, the server logs a line starting with `INTEGRITY:` to `server.log` and does not start that process. `/healthz` turns not-ok, the page's process list shows the process as blocked, and the check runs again every 5 minutes.
+
+> [!NOTE]
+> This guards against a swapped, half-copied or accidentally replaced binary. It is not a defence against someone who can already write to this account's files.
 
 After a deliberate upgrade (verify the download's signature or published checksum first):
 
 1. Replace the files in `bin`.
 2. From the `bin` folder in Git Bash, write the new hashes into the repo:
-   `sha256sum sing-box.exe tor/tor.exe tor/pluggable_transports/lyrebird.exe tor/pluggable_transports/conjure-client.exe > <repo>/bin.sha256`
-   (in PowerShell, `Get-FileHash -Algorithm SHA256` works too: one `<hash>  <relative path>`
-   line per file).
-3. Update the versions in the table above, commit `bin.sha256`, and restart the service.
+   ```sh
+   sha256sum sing-box.exe tor/tor.exe tor/pluggable_transports/lyrebird.exe \
+     tor/pluggable_transports/conjure-client.exe > <repo>/bin.sha256
+   ```
+   In PowerShell, `Get-FileHash -Algorithm SHA256` works too: write one `<hash>  <relative path>` line per file.
+3. Update the versions under [Requirements](#requirements), commit `bin.sha256`, and restart the service.
+
+## Project layout
+
+```
+.
+├── rust/                  Main server (dist\sphere-vpn.exe), a port of src/
+│   └── src/
+│       ├── main.rs        HTTP server, routes, tunnel, supervisor, WARP registration, tests scheduler
+│       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
+│       ├── probe.rs       Exit tests through each exit's SOCKS port, remote-path test
+│       ├── auth.rs        Gateway assertion, guest refusal, hwk check, constant-time path compare
+│       ├── owners.rs      Owner allowlist (SPHERE_OWNER_IDS or the gateway's allowedGithubIds)
+│       ├── sphere_auth.rs Vendored gateway verifier (generated, do not edit here)
+│       ├── sphere_kit.rs  Vendored atomic file writes (generated, do not edit here)
+│       └── util.rs        Logging with rotation, ids, small helpers
+├── src/                   Node fallback panel (the original implementation)
+├── public/                Control page: index.html, app.js, style.css, icon, vendor/qrcode.js
+├── scripts/
+│   ├── install-task.ps1   Registers the SphereVPN scheduled task (-Node, -NoStart)
+│   ├── sphere-vpn-hidden.vbs  Hidden launcher for the Node panel
+│   └── make-icon.py       Builds public/icon.svg and assets/icon.svg
+├── assets/icon.svg        Project icon
+├── bin.sha256             Pinned hashes of the binaries that run
+├── dist/                  Build output (dist\sphere-vpn.exe; not committed)
+└── package.json           npm start for the Node panel
+```
+
+`rust/src/sphere_auth.rs`, `rust/src/sphere_kit.rs`, `src/sphere-auth.mjs` and `src/sphere-kit.mjs` are generated from the gateway repo's `clients/` folder. Change them there, not here.
+
+## Troubleshooting
+
+| Symptom | Where to look |
+| --- | --- |
+| The panel exits right away | `server.log`. A `STATE:` line means `state.json` could not be read or parsed: fix or restore it, or move it away to start fresh (which issues new links and a new WARP key). `WARP registration failed` means the first-run registration could not reach Cloudflare. |
+| sing-box or Tor shows as blocked | An `INTEGRITY:` line in `server.log`. The binary does not match `bin.sha256`; see [Binary integrity](#binary-integrity). |
+| `/healthz` is not ok | Check `singbox`, `tor`, `torBootstrap` and `warp` in its answer, then `sing-box.log` and `tor.log`. |
+| Every page request is 401 | No valid assertion: the gateway's public key file is missing, or the request did not come through the gateway with `Host: vpn.spherein.space`. |
+| 401 even when signed in | No owner ids could be read (logged once), or the session's `sub` is not on the list. |
+| 403 "Sign in with your security key." | The session was not made with a security key. Only `/api/state` works without one. |
+| A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly nine ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
+| Remote devices are slow | Remote speed is capped by the home upload. Compare the remote test with the local WARP test on the page. |
+
+## License
+
+[MIT](LICENSE)
