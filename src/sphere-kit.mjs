@@ -15,10 +15,15 @@
 //   sendJson(res, status, body)    JSON answer with Content-Length and no-store
 //   sendError(res, status, code, message)   { error: { code, message } }
 //   nowMs(), iso(ms)               storage timestamps are integer ms; wire timestamps are ISO 8601 UTC
+//   buildInfo(srcDir)              which build runs, for /healthz "build": { commit, dirty, built_at, source }. From env
+//                                  SPHERE_BUILD (JSON, set in images; source "env"), else git in srcDir (default: this
+//                                  file's folder; source "git"), else all null (source "none"). Cached per folder.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 
 const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
@@ -115,3 +120,42 @@ export const sendError = (res, status, code, message) => sendJson(res, status, {
 
 export const nowMs = () => Date.now();
 export const iso = (ms = Date.now()) => new Date(ms).toISOString();
+
+// Build identity. Git flags: a CRLF checkout or a 9p mount's file modes must not count as changes.
+const GIT_FLAGS = ['-c', 'core.autocrlf=true', '-c', 'core.filemode=false'];
+const HEX = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+const builds = new Map();
+
+function buildFromEnv(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return null; }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const commit = typeof v.commit === 'string' && HEX.test(v.commit.toLowerCase()) ? v.commit.toLowerCase() : null;
+  const dirty = typeof v.dirty === 'boolean' ? v.dirty : null;
+  const builtAt = typeof v.built_at === 'string' && v.built_at ? v.built_at : null;
+  return { commit, dirty, built_at: builtAt, source: 'env' };
+}
+
+function git(dir, args) {
+  const r = spawnSync('git', [...GIT_FLAGS, ...args], {
+    cwd: dir, encoding: 'utf8', timeout: 1000, windowsHide: true,
+    stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  });
+  return r.status === 0 && !r.error ? r.stdout : null;
+}
+
+export function buildInfo(srcDir = path.dirname(fileURLToPath(import.meta.url))) {
+  const key = path.resolve(srcDir);
+  if (builds.has(key)) return { ...builds.get(key) };
+  let info = process.env.SPHERE_BUILD ? buildFromEnv(process.env.SPHERE_BUILD) : null;
+  if (!info) {
+    const head = (git(key, ['rev-parse', 'HEAD']) || '').trim().toLowerCase();
+    if (HEX.test(head)) {
+      const status = git(key, ['status', '--porcelain', '--untracked-files=no']);
+      info = { commit: head, dirty: status === null ? null : status.trim() !== '', built_at: null, source: 'git' };
+    }
+  }
+  if (!info) info = { commit: null, dirty: null, built_at: null, source: 'none' };
+  builds.set(key, info);
+  return { ...info };
+}

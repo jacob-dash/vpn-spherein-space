@@ -1,0 +1,16 @@
+#!/bin/sh
+# Checks before a push: clippy (warnings allowed) and the unit tests of the Rust panel.
+# Enabled with: git config privacy-guard.localhooks .githooks (the global privacy guard runs it after itself).
+# SPHERE_CHECKS=off skips them. Builds go to rust/target/agent-check, never to rust/target/release or dist/,
+# which the live panel runs from. cargo fmt is not checked: the tree is not rustfmt-formatted.
+if [ "${SPHERE_CHECKS:-on}" = "off" ]; then
+  echo "pre-push checks skipped (SPHERE_CHECKS=off)"
+  exit 0
+fi
+set -e
+cd "$(git rev-parse --show-toplevel)/rust"
+echo "pre-push: cargo clippy"
+cargo clippy --quiet --all-targets --target-dir target/agent-check
+echo "pre-push: cargo test"
+cargo test --quiet --target-dir target/agent-check
+echo "pre-push: checks passed"

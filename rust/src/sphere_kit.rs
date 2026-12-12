@@ -9,6 +9,10 @@
 //!   health(ok, extra)              the /healthz body: {"ok": .., ...extra}
 //!   error_body(code, message)      {"error": {"code", "message"}}
 //!   now_ms()                       storage timestamps are integer ms
+//!   build_info()                   which build runs, for /healthz "build": {commit, dirty, built_at, source}. From env
+//!                                  SPHERE_BUILD at run time (JSON, set in images; source "env"), else the same JSON
+//!                                  baked in at compile time by sphere_build.rs in build.rs (source "compiled"), else
+//!                                  all null (source "none"). Computed once.
 #![allow(dead_code)]
 
 use std::io::Write;
@@ -77,6 +81,35 @@ pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// {"commit","dirty","built_at"} JSON from SPHERE_BUILD, normalised to the wire shape; None when it is not an object.
+pub fn parse_build(text: &str, source: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let v = v.as_object()?;
+    let commit = v
+        .get("commit")
+        .and_then(|c| c.as_str())
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| (c.len() == 40 || c.len() == 64) && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    let dirty = v.get("dirty").and_then(|d| d.as_bool());
+    let built_at = v.get("built_at").and_then(|t| t.as_str()).filter(|t| !t.is_empty());
+    Some(serde_json::json!({ "commit": commit, "dirty": dirty, "built_at": built_at, "source": source }))
+}
+
+pub fn build_info() -> serde_json::Value {
+    static INFO: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        std::env::var("SPHERE_BUILD")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .and_then(|t| parse_build(&t, "env"))
+            .or_else(|| option_env!("SPHERE_BUILD").and_then(|t| parse_build(t, "compiled")))
+            .unwrap_or_else(|| {
+                serde_json::json!({ "commit": null, "dirty": null, "built_at": null, "source": "none" })
+            })
+    })
+    .clone()
+}
+
 #[cfg(test)]
 mod kit_tests {
     use super::*;
@@ -92,5 +125,23 @@ mod kit_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp files left");
         assert_eq!(health(true, serde_json::json!({"n": 3}))["n"], 3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn build_shapes() {
+        let c = "0123456789ABCDEF0123456789abcdef01234567";
+        let v = parse_build(&format!(r#"{{"commit":"{c}","dirty":false,"built_at":"2026-12-12T10:00:00Z"}}"#), "env").unwrap();
+        assert_eq!(v["commit"], c.to_ascii_lowercase());
+        assert_eq!(v["dirty"], false);
+        assert_eq!(v["built_at"], "2026-12-12T10:00:00Z");
+        assert_eq!(v["source"], "env");
+        let v = parse_build(r#"{"commit":"abc","dirty":"yes"}"#, "compiled").unwrap();
+        assert!(v["commit"].is_null() && v["dirty"].is_null() && v["built_at"].is_null());
+        assert!(parse_build("not json", "env").is_none());
+        assert!(parse_build("[1]", "env").is_none());
+        let b = build_info();
+        assert_eq!(b.as_object().unwrap().len(), 4);
+        assert!(["env", "compiled", "none"].contains(&b["source"].as_str().unwrap()));
+        assert_eq!(build_info(), b, "computed once");
     }
 }
