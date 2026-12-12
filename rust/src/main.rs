@@ -574,42 +574,81 @@ fn rotate_links() -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------ tests ----
-fn run_tests(which: &str) {
+// A failed test is tried again after these pauses before it counts. /healthz follows the WARP
+// result, so one dropped TLS handshake used to mark the VPN down (and alert) for 30 minutes.
+const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
+// Exits that still failed after their retries are tested again this soon, not in 30 minutes.
+const RECHECK: Duration = Duration::from_secs(5 * 60);
+
+fn test_ok(r: &Value) -> bool { r.get("ok").and_then(Value::as_bool).unwrap_or(false) }
+
+fn test_once(e: &str) -> Value {
     let a = app();
-    if a.testing.swap(true, Ordering::SeqCst) { return; }   // a run is already under way
-    let list: Vec<&str> = if which == "all" { vec!["warp", "tor", "direct", "remote"] } else { vec![which] };
-    for e in list {
+    if e == "remote" {
+        // The throwaway client is the pinned sing-box too: checked like every other start.
+        let state = lock(&a.state).clone();
+        let sb = join(&a.paths.bin, "sing-box.exe");
+        probe::test_remote(&state, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text))
+    } else {
+        probe::test_exit(e, &a.ports)
+    }
+}
+
+fn run_tests(which: &str) -> Option<Vec<String>> {
+    let list: Vec<String> = if which == "all" { ["warp", "tor", "direct", "remote"].map(String::from).to_vec() } else { vec![which.to_string()] };
+    run_list(&list)
+}
+
+/// Tests these exits; the ones that still failed after their retries come back.
+/// None when another run was already under way (nothing was tested).
+fn run_list(list: &[String]) -> Option<Vec<String>> {
+    let a = app();
+    if a.testing.swap(true, Ordering::SeqCst) { return None; }   // a run is already under way
+    let mut failed = Vec::new();
+    for e in list.iter().map(String::as_str) {
         let tp = a.tor_progress.load(Ordering::Relaxed);
         if e == "tor" && tp < 100 {
             lock(&a.results).insert("tor".into(), json!({ "exit": "tor", "ok": false, "started": now_iso(), "error": format!("Tor is still starting ({tp}%)") }));
+            failed.push(e.to_string());
             continue;
         }
-        let r = if e == "remote" {
-            // The throwaway client is the pinned sing-box too: checked like every other start.
-            let state = lock(&a.state).clone();
-            let sb = join(&a.paths.bin, "sing-box.exe");
-            probe::test_remote(&state, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text))
-        } else {
-            probe::test_exit(e, &a.ports)
-        };
+        let mut r = test_once(e);
+        let mut first_error: Option<String> = None;
+        let mut tries = 1;
+        for pause in RETRY_AFTER {
+            if test_ok(&r) { break; }
+            if first_error.is_none() { first_error = r.get("error").and_then(Value::as_str).map(String::from); }
+            std::thread::sleep(pause);
+            r = test_once(e);
+            tries += 1;
+        }
         let show = |k: &str, none: &str| match r.get(k) {
             None | Some(Value::Null) => none.to_string(),
             Some(Value::String(s)) => s.clone(),
             Some(v) => v.to_string(),
         };
-        if r.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            log!("test {e}: {} {} Mbps {} ms {}", show("grade", "undefined"), show("mbps", "-"), show("latencyMs", "-"), show("country", ""));
+        // A pass on a retry still names the first failure, so flaky exits stay visible in the log.
+        let retried = match (&first_error, tries) {
+            (_, 1) => String::new(),
+            (Some(err), n) if test_ok(&r) => format!(" (try {n}; first: {err})"),
+            (_, n) => format!(" ({n} tries)"),
+        };
+        if test_ok(&r) {
+            log!("test {e}: {} {} Mbps {} ms {}{retried}", show("grade", "undefined"), show("mbps", "-"), show("latencyMs", "-"), show("country", ""));
         } else {
-            log!("test {e}: {}", show("error", "undefined"));
+            log!("test {e}: {}{retried}", show("error", "undefined"));
+            failed.push(e.to_string());
         }
         lock(&a.results).insert(e.to_string(), r);
     }
     let text = pretty(&Value::Object(lock(&a.results).clone()));
     let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.results()), text.as_bytes());
     a.testing.store(false, Ordering::SeqCst);
+    Some(failed)
 }
 
-// First run once Tor is up (or after two minutes regardless), then every 30 minutes.
+// First run once Tor is up (or after two minutes regardless), then every 30 minutes; an exit
+// that failed is tested again every 5 minutes until it passes.
 fn scheduler() {
     let a = app();
     let every = Duration::from_secs(30 * 60);
@@ -618,10 +657,15 @@ fn scheduler() {
         std::thread::sleep(Duration::from_secs(3));
         if a.tor_progress.load(Ordering::Relaxed) >= 100 || a.started.elapsed() > Duration::from_secs(120) { break; }
     }
-    run_tests("all");
+    let mut failed = run_tests("all").unwrap_or_default();
     loop {
         let now = Instant::now();
         while next <= now { next += every; }
+        if !failed.is_empty() && now + RECHECK < next {
+            std::thread::sleep(RECHECK);
+            if let Some(f) = run_list(&failed) { failed = f; }
+            continue;
+        }
         std::thread::sleep(next - now);
         next += every;
         // sing-box and Tor keep their logs open: cap them in place while they run.
@@ -629,7 +673,7 @@ fn scheduler() {
             let running = lock(&a.procs[i].info).running;
             util::cap_foreign_log(&join(&a.paths.data, f), 2 * util::log_cap(), running);
         }
-        run_tests("all");
+        if let Some(f) = run_tests("all") { failed = f; }
     }
 }
 
@@ -1057,7 +1101,7 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             let which = if truthy(wanted) { wanted.and_then(Value::as_str).unwrap_or("") } else { "all" };
             if which != "all" && which != "remote" && !EXITS.contains(&which) { return Ok(error(400, "Unknown exit")); }
             let which = which.to_string();
-            if !spawn_thread("tests", 256 * 1024, move || run_tests(&which)) { return Err("could not start the test thread".into()); }
+            if !spawn_thread("tests", 256 * 1024, move || { run_tests(&which); }) { return Err("could not start the test thread".into()); }
             Ok(json_resp(202, json!({ "ok": true })))
         }
         "/api/tor/newnym" => {
