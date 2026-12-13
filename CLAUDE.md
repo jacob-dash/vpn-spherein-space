@@ -19,7 +19,11 @@ paths) are in the owner's private notes (SPHERE.md).
 
 ## Never
 - An edit to the Node fallback in `src/` must also go into `rust/src/` (and the reverse when the fallback should
-  keep up), or a fallback start brings old behaviour back.
+  keep up), or a fallback start brings old behaviour back. Devices, subscriptions, path moves, Tor settings and the
+  history are Rust-only by decision; `node_fallback_matches` (cargo test) checks that both still write the same
+  sing-box.json and torrc and that Node keeps the new state.json fields.
+- Never hand out or log the internal UUIDs (`users`) or `internalPath`: devices get their own UUIDs, and the panel
+  swaps them for the internal ones in each tunnel.
 - Every restart of the panel restarts sing-box and Tor and drops connected devices for a few seconds: never restart
   it casually, and batch changes into one restart.
 - Never mint new links when `state.json` cannot be read: the panel exits with a `STATE:` line instead, on purpose.

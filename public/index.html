@@ -27,13 +27,52 @@
   <section class="panel">
     <div class="panel-head">
       <h2>Devices</h2>
-      <span class="sub">Add a profile to your VPN app</span>
-      <button id="rotate" class="link danger head-action" type="button">Replace links</button>
+      <span class="sub" id="devices-sub">One link per device</span>
+      <button id="rotate" class="link danger head-action" type="button">Replace all links</button>
     </div>
     <div id="profiles" class="profiles"></div>
-    <p class="hint">Hiddify, v2rayN, v2rayNG or Streisand: import a link, then turn on VPN mode. Treat links like passwords.</p>
+    <form id="add-device" class="add-device">
+      <input id="new-name" type="text" maxlength="40" placeholder="New device name" aria-label="New device name" autocomplete="off">
+      <select id="new-profile" aria-label="Exit for the new device"></select>
+      <button class="btn" type="submit">Add</button>
+    </form>
+    <p class="hint">Hiddify, v2rayN, v2rayNG or Streisand: add the subscription address (it follows link changes by itself) or import the link, then turn on VPN mode. Treat both like passwords.</p>
   </section>
 </div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>History</h2>
+    <span class="sub" id="history-sub">Last 7 days of exit tests</span>
+    <div class="seg head-action" role="group" aria-label="Measure">
+      <button type="button" data-m="mbps" class="on">Speed</button>
+      <button type="button" data-m="ms">Response time</button>
+      <button type="button" data-m="table">Table</button>
+    </div>
+  </div>
+  <div id="history" class="history"></div>
+</section>
+
+<details class="panel details" id="settings-panel">
+  <summary><h2>Settings</h2><span class="sub" id="settings-sub"></span></summary>
+  <div class="detail-grid settings">
+    <form id="path-form">
+      <h3>Tunnel address</h3>
+      <label class="field">Move it automatically
+        <select id="path-rotation"><option value="off">Never</option><option value="daily">Every day</option><option value="weekly">Every week</option></select>
+      </label>
+      <p class="hint" id="path-note">The old address keeps working until the next move, so devices on a subscription follow it. Devices with an imported link stop working after that.</p>
+      <div class="row"><button class="btn" type="submit">Save</button><button id="move-path" class="link" type="button">Move it now</button></div>
+    </form>
+    <form id="tor-form">
+      <h3>Tor</h3>
+      <label class="field">Exit countries <input id="tor-countries" type="text" placeholder="Any (for example: de, nl, ch)" autocomplete="off"></label>
+      <label class="field">Bridges (obfs4, webtunnel, meek_lite; one per line)
+        <textarea id="tor-bridges" rows="3" spellcheck="false" placeholder="From bridges.torproject.org"></textarea></label>
+      <div class="row"><button class="btn" type="submit">Apply</button><span class="hint">Applied to the running Tor; nothing restarts.</span></div>
+    </form>
+  </div>
+</details>
 
 <details class="panel details">
   <summary><h2>Details</h2><span class="sub" id="details-sub"></span></summary>
@@ -48,7 +87,8 @@
   <form method="dialog" class="qr-box">
     <h2 id="qr-title"></h2>
     <div id="qr" class="qr"></div>
-    <p class="sub">In your VPN app, choose “Add from QR code”.</p>
+    <p class="sub" id="qr-note">In your VPN app, choose “Add from QR code”.</p>
+    <button id="qr-switch" class="link" type="button"></button>
     <button class="btn">Done</button>
   </form>
 </dialog>

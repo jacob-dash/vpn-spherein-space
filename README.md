@@ -44,9 +44,14 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 - One default exit, chosen on the page and switched live through sing-box's selectors.
 
 **Devices**
-- Three connection profiles, each with its own VLESS UUID: *Default exit* (follows the page), *Cloudflare WARP* and *Tor (over WARP)*.
-- Copy a `vless://` link or scan its QR code.
-- **Replace links** issues new UUIDs and a new WebSocket path in one step.
+- One link per device (up to 32), each with its own VLESS UUID and one of three profiles: *Default exit* (follows the page), *Cloudflare WARP* or *Tor (over WARP)*.
+- Add, rename, give a new link to, or remove one device without touching the others. Its open tunnels close at once.
+- Each device has a **subscription address** (`https://vpn.spherein.space/s/<secret>`) that Hiddify, v2rayN and v2rayNG fetch by themselves, so the device follows a new link or tunnel address without being set up again.
+- Copy a `vless://` link or the subscription address, or scan either as a QR code.
+- Per device: when it was last connected, how many tunnels it opened, and bytes up and down.
+- **Replace all links** (after a leak) issues new UUIDs, subscription addresses and tunnel address in one step.
+- The tunnel address can move by itself every day or week. The old one keeps working until the next move, so devices on a subscription follow it.
+- None of these changes restarts sing-box or Tor: connected devices stay connected.
 
 **On the PC itself**
 - `127.0.0.1:2080` is an HTTP + SOCKS5 proxy on the default exit; `2081` is WARP only, `2082` is Tor only, `2083` is Direct.
@@ -55,7 +60,11 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 - Exit tests at start and every 30 minutes: exit IP, country, WARP and Tor confirmation, response time and download speed. A remote test goes the whole way a phone does.
 - sing-box and Tor restart with a backoff if they crash. They run in a kill-on-close job, so they end when the panel ends.
 - Every binary is checked against pinned SHA-256 hashes before it starts ([Binary integrity](#binary-integrity)).
-- `GET /healthz` reports process and exit health as JSON.
+- `GET /healthz` reports process and exit health as JSON, with a one-line `reason` when it is not ok.
+- A 7-day test history (speed and response time per exit, failed tests marked), as charts or a table.
+
+**Tor settings**
+- Exit countries (`ExitNodes`, strict) and bridges (obfs4, webtunnel, meek_lite or plain), applied to the running Tor through its control port and written to `torrc` for the next start.
 
 **Footprint**
 - The Rust server uses about 2 MB of memory, against 59 MB for the Node version. sing-box 1.14.8 uses about 58 MB even with an empty config.
@@ -81,7 +90,7 @@ flowchart LR
 
 1. A device opens a TLS WebSocket to `vpn.spherein.space:443`. Cloudflare passes it through the tunnel to the gateway.
 2. The gateway lets the secret WebSocket path through without a sign-in. It reads that path from `gateway-open.json`, which the panel writes (the gateway's `openFile` setting), so the path never sits in a repository. Every other path needs an owner session, and the gateway adds a signed `X-Sphere-Auth` assertion.
-3. The panel compares the path in constant time and pipes the connection, untouched, to sing-box's VLESS inbound. The VLESS UUID is what actually admits a device. The secret path only keeps scanners out.
+3. The panel compares the path in constant time, reads the device's VLESS UUID (from the WebSocket early data in `Sec-WebSocket-Protocol`, or else from the first WebSocket frame) and checks it against the device list. A known device's UUID is replaced by its profile's internal UUID, and the public path by the internal one, before the connection is piped to sing-box's VLESS inbound. The early-data value sing-box echoes is put back to the one the device sent. Unknown UUIDs, including the internal ones, never reach sing-box. sing-box knows only the three internal UUIDs and the internal path, which is why devices and the public path change without a restart.
 4. sing-box routes by profile and default exit. Tor's SOCKS port is one of sing-box's outbounds, and Tor reaches its guard through sing-box's WARP-only SOCKS port.
 
 ## Exits
@@ -104,8 +113,9 @@ flowchart LR
 ## Using it
 
 1. Sign in at `https://vpn.spherein.space` through the gateway's portal.
-2. Under **Devices**, copy a link or scan its QR code into **Hiddify** (all platforms), **v2rayN** (Windows), **v2rayNG** (Android) or **Streisand** (iOS), then turn on VPN/TUN mode.
+2. Under **Devices**, add a device and choose its profile. Then add its subscription address (or copy its link, or scan either QR code) in **Hiddify** (all platforms), **v2rayN** (Windows), **v2rayNG** (Android) or **Streisand** (iOS), and turn on VPN/TUN mode.
    - *Default exit* follows the exit chosen on the page. *WARP* and *Tor* are fixed.
+   - On the first start with device support, the three links that existed before become three devices with the same UUIDs, so nothing set up earlier stops working.
 3. On the PC itself, point programs at `127.0.0.1:2080` (default exit), `2081` (WARP), `2082` (Tor) or `2083` (Direct).
 
 The page tests every exit (exit IP, country, WARP/Tor confirmation, response time, download speed from a 5 MB file, 1 MB through Tor) at start and every 30 minutes. It also runs a full remote-path test: a throwaway sing-box client connects through `vpn.spherein.space:443` with the *Default exit* profile, as a phone does. Remote speed is limited by the home connection's **upload**, because everything a remote device downloads leaves the house upstream.
@@ -117,7 +127,8 @@ The page also shows the processes (running since, restarts, last exit, blocked),
 - **Gateway assertion only.** The control page and `/api` answer only requests that the gateway signed for the owner (`X-Sphere-Auth`, an Ed25519 v2 assertion checked against the gateway's public key, pinned to this host name). The `Host` header alone is never trusted, so nothing local can skip the sign-in by talking to `127.0.0.1:8850`. Without the key file, nobody is signed in.
 - **Owner allowlist.** The assertion's `sub` must be one of the owner ids (`SPHERE_OWNER_IDS`, or `allowedGithubIds` in the gateway's `sphere.config.json`). If no ids can be read, every signed-in request is refused, and the panel logs this once.
 - **Guests are refused.** Guest links never reach the page.
-- **Security key for anything sensitive.** The page, the connection links (`/api/links`) and every change need a session made with a security key (`amr` contains `hwk`). This is checked here as well as at the gateway. Any other owner session, such as an API key from the gateway, may read only `/api/state`, which never contains links. The page fetches links only when it needs them (`linksId` in the status says when they changed), and it stops polling while its tab is hidden.
+- **Security key for anything sensitive.** The page, the connection links, subscription addresses and bridge lines (`/api/links`) and every change need a session made with a security key (`amr` contains `hwk`). This is checked here as well as at the gateway. Any other owner session, such as an API key from the gateway, may read only `/api/state` and `/api/history`, which never contain links or subscription addresses.
+- **Subscription addresses** are as secret as the link they hand out. The gateway lets exactly those paths through (from `gateway-open.json`); the panel compares the secret in constant time. The page fetches links only when it needs them (`linksId` in the status says when they changed), and it stops polling while its tab is hidden.
 - **Cross-site requests.** POSTs must be `application/json`, and a foreign `Origin` is refused.
 - **Fixed error text.** Errors are answered with a fixed message. The details go to `server.log`.
 - **Secrets stay out of the repo.** The WARP key, UUIDs, WebSocket path and sing-box controller secret live only in `state.json` in the data folder. The unused WARP account token is not kept.
@@ -169,7 +180,9 @@ npm start            # node src/server.js
 ```
 
 > [!IMPORTANT]
-> `rust/` is a port of `src/`, and both are kept. A change to `src/` must also be made in `rust/src/`. For the same `state.json`, the Rust server writes the same bytes.
+> `rust/` is a port of `src/`, and both are kept. A change to `src/` must also be made in `rust/src/`. For the same `state.json`, both write the same `sing-box.json` and `torrc`, and the Node panel keeps every field it does not know; the test `node_fallback_matches` (run by `cargo test`, through `scripts/parity.mjs` in a throwaway folder) checks this.
+>
+> Devices, subscriptions, path moves, Tor settings and the history are in the Rust server only. If the Node panel ever starts, it admits only the three internal UUIDs (`users` in `state.json`) on the current public path. Those are the UUIDs of the three devices made from the original links, until they get new links; every other device, and every device after a tunnel address move, stops working until the Rust panel is back. Removed devices that still hold one of those UUIDs work again under it. Tor settings are ignored by the Node panel's `torrc`.
 
 ### A test copy beside the live one
 
@@ -216,9 +229,11 @@ Everything is set by environment variables. Nothing secret is read from the repo
 
 | File | Contents |
 | --- | --- |
-| `state.json` | WARP key, VLESS UUIDs, WebSocket path, sing-box API secret, default exit. **Private.** |
-| `gateway-open.json` | `{"open": ["<ws path>"]}` for the gateway's `openFile`. Rewritten on every save. |
+| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit. **Private.** |
+| `gateway-open.json` | `{"open": [...]}` for the gateway's `openFile`: the tunnel path, the previous one during its grace period, and each device's `/s/<secret>`. Rewritten on every save. |
 | `results.json` | Last exit test results. |
+| `history.jsonl` | One line per exit test (time, exit, ok, ms, Mbps; no errors or addresses). Cut back to the newest 3,000 lines past 512 KB. |
+| `device-stats.json` | Per device id: last seen, tunnels opened, bytes up and down. Saved once a minute when changed. |
 | `sing-box.json`, `torrc` | Generated configs. |
 | `remote-test.json` | Config of the throwaway client used by the remote test. |
 | `server.log`, `sing-box.log`, `tor.log` | Logs (capped, see [Operations](#operations)). |
@@ -231,14 +246,19 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/healthz` | none | `{"ok", "singbox", "tor", "torBootstrap", "warp", "remote"}`. `ok` is false while sing-box or Tor is down, Tor has not bootstrapped, or the last WARP test failed. |
-| `GET` | `/api/state` | any owner session | Status: default exit, health, processes, test results, traffic, profiles (without links), `linksId`. |
-| `GET` | `/api/links` | owner + `hwk` | The three `vless://` links and `linksId`. |
+| `GET` | `/healthz` | none | `{"ok", "reason", "singbox", "tor", "torBootstrap", "warp", "remote", "failing"}`. `ok` is false while sing-box or Tor is down, Tor has not bootstrapped, or the last WARP test failed; `reason` says which in one line; `failing` names the exits whose last test failed. |
+| `GET` | `/api/state` | any owner session | Status: default exit, health, processes, test results, traffic, profiles, devices (name, profile, use; no links), settings, `linksId`. |
+| `GET` | `/api/history` | any owner session | The last 7 days of tests per exit: `[time ms, ok, ms, Mbps]`. |
+| `GET` | `/api/links` | owner + `hwk` | Each device's `vless://` link and subscription address, the bridge lines, and `linksId`. |
+| `GET` | `/s/<secret>` | the secret | A device's subscription: its link, base64 encoded, with `profile-update-interval: 6`. |
 | `GET` | `/`, `/app.js`, `/style.css`, `/icon.svg`, `/qrcode.js` | owner + `hwk` | The control page. Served with an ETag and `Cache-Control: private, no-cache`. |
 | `POST` | `/api/exit` | owner + `hwk` | `{"exit": "warp" \| "tor" \| "direct"}` sets the default exit. |
 | `POST` | `/api/test` | owner + `hwk` | `{"exit": "all" \| "remote" \| "warp" \| "tor" \| "direct"}` starts tests (202). |
 | `POST` | `/api/tor/newnym` | owner + `hwk` | Asks Tor for new circuits (503 until Tor has bootstrapped). |
-| `POST` | `/api/rotate` | owner + `hwk` | Replace links: new UUIDs and a new WebSocket path. |
+| `POST` | `/api/rotate` | owner + `hwk` | `{"scope": "all"}` (default): new UUIDs and subscription addresses for every device and a new tunnel address, closing every tunnel. `{"scope": "path"}`: a new tunnel address; the old one works for a day. |
+| `POST` | `/api/devices` | owner + `hwk` | `{"action": "add", "name", "profile"}`, `{"action": "rename", "id", "name"}`, `{"action": "renew", "id"}` (new UUID and subscription address) or `{"action": "remove", "id"}`. Renew and remove close the device's tunnels. |
+| `POST` | `/api/settings` | owner + `hwk` | `{"pathRotation": "off" \| "daily" \| "weekly"}`, counted from now. |
+| `POST` | `/api/tor` | owner + `hwk` | `{"countries": ["de", ...], "bridges": ["obfs4 ...", ...]}`; empty lists clear them. Refused if Tor refuses them. |
 | `GET` (Upgrade) | `/t/<secret>` | VLESS UUID | The tunnel, piped to sing-box. A wrong path is a 404. |
 
 ## Deployment
@@ -288,6 +308,9 @@ After a deliberate upgrade (verify the download's signature or published checksu
 │   └── src/
 │       ├── main.rs        HTTP server, routes, tunnel, supervisor, WARP registration, tests scheduler
 │       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
+│       ├── devices.rs     Devices, subscriptions, tunnel UUID/path rewrite, path moves
+│       ├── history.rs     Test history (history.jsonl)
+│       ├── tor.rs         Tor exit countries and bridges, control port
 │       ├── probe.rs       Exit tests through each exit's SOCKS port, remote-path test
 │       ├── auth.rs        Gateway assertion, guest refusal, hwk check, constant-time path compare
 │       ├── owners.rs      Owner allowlist (SPHERE_OWNER_IDS or the gateway's allowedGithubIds)
@@ -298,6 +321,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 ├── public/                Control page: index.html, app.js, style.css, icon, vendor/qrcode.js
 ├── scripts/
 │   ├── install-task.ps1   Registers the SphereVPN scheduled task (-Node, -NoStart)
+│   ├── parity.mjs         Node side of the fallback parity test
 │   ├── sphere-vpn-hidden.vbs  Hidden launcher for the Node panel
 │   └── make-icon.py       Builds public/icon.svg and assets/icon.svg
 ├── assets/icon.svg        Project icon
