@@ -18,6 +18,12 @@
 //! overrides), a PEM `PUBLIC KEY`. The gateway writes a new one on every start, so the file is
 //! read again whenever its modification time changes. No key file: nobody is signed in.
 //!
+//! The file may hold several PEM keys (at most 8), one after the other: an assertion signed by any
+//! of them is accepted. That is how the gateway's signing key is replaced without a moment where
+//! sites refuse sign-ins (scripts/rotate-key.mjs in the gateway's repo). The key bytes this module
+//! hands around ([`public_key`], [`public_key_from`], the `public` argument of [`verify`]) are the
+//! 32-byte keys one after the other, so callers need no change.
+//!
 //! Needs the crates `ring` 0.17, `base64` 0.22 and `serde_json` 1.
 #![allow(dead_code)]
 
@@ -33,11 +39,38 @@ pub const HEADER: &str = "x-sphere-auth";
 /// SubjectPublicKeyInfo for an Ed25519 key: this prefix, then the 32 key bytes.
 pub const ED25519_SPKI_PREFIX: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
-/// The raw 32-byte Ed25519 key in an SPKI PEM (`PUBLIC KEY`), or None.
-pub fn ed25519_from_pem(pem: &str) -> Option<Vec<u8>> {
-    let b64: String = pem.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();
+/// The most keys a key file may list.
+pub const MAX_KEYS: usize = 8;
+
+/// The raw 32-byte Ed25519 key of one SPKI PEM block, or None.
+fn ed25519_from_block(body: &str) -> Option<Vec<u8>> {
+    let b64: String = body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("-----")).collect();
     let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     (der.len() == 44 && der[..12] == ED25519_SPKI_PREFIX).then(|| der[12..].to_vec())
+}
+
+/// Every Ed25519 key in a PEM text (`PUBLIC KEY` blocks, in order, at most [`MAX_KEYS`]), the
+/// 32-byte keys one after the other, or None when there is none. Blocks that are not an
+/// Ed25519 key are skipped.
+pub fn ed25519_from_pem(pem: &str) -> Option<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
+    const END: &str = "-----END PUBLIC KEY-----";
+    let mut out = Vec::new();
+    let mut rest = pem;
+    let mut found = 0;
+    while let Some(b) = rest.find(BEGIN) {
+        let after = &rest[b + BEGIN.len()..];
+        let Some(e) = after.find(END) else { break };
+        if let Some(k) = ed25519_from_block(&after[..e]) {
+            out.extend_from_slice(&k);
+            found += 1;
+            if found == MAX_KEYS {
+                break;
+            }
+        }
+        rest = &after[e + END.len()..];
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// `SPHERE_AUTH_PUBLIC_KEY_FILE`, else `%LOCALAPPDATA%\sphere-auth\signing.pub`.
@@ -84,7 +117,8 @@ pub fn is_guest(p: &Value) -> bool {
     p.get("amr").and_then(Value::as_array).is_some_and(|a| a.iter().any(|m| m.as_str() == Some("guest")))
 }
 
-/// The verified payload of an assertion, checked with the raw 32-byte `public` key, or None.
+/// The verified payload of an assertion, or None. `public`: one or more raw 32-byte keys one after
+/// the other (as [`public_key_from`] returns them); a signature by any of them is accepted.
 pub fn verify(public: &[u8], token: &str, expect_host: &str, now: f64, guests: bool) -> Option<Value> {
     let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok();
     let mut parts = token.split('.');
@@ -92,10 +126,16 @@ pub fn verify(public: &[u8], token: &str, expect_host: &str, now: f64, guests: b
         return None;
     };
     let want = norm(expect_host);
-    if body.is_empty() || sig.is_empty() || parts.next().is_some() || want.is_empty() || public.len() != 32 {
+    if body.is_empty() || sig.is_empty() || parts.next().is_some() || want.is_empty() {
         return None;
     }
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public).verify(format!("v2.{body}").as_bytes(), &b64(sig)?).ok()?;
+    if public.is_empty() || public.len() % 32 != 0 || public.len() / 32 > MAX_KEYS {
+        return None;
+    }
+    let (signed, signature) = (format!("v2.{body}"), b64(sig)?);
+    public
+        .chunks(32)
+        .find(|k| ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, k).verify(signed.as_bytes(), &signature).is_ok())?;
     let p: Value = serde_json::from_slice(&b64(body)?).ok()?;
     if !p.is_object() || p.get("host").and_then(Value::as_str).map(norm) != Some(want) {
         return None;
@@ -217,5 +257,29 @@ mod tests {
         assert_eq!(public_key_from(&f).as_deref(), Some(k.public_key().as_ref()));
         let _ = std::fs::remove_file(&f);
         assert!(public_key_from(&f).is_none());
+    }
+
+    fn pem_of(k: &Ed25519KeyPair) -> String {
+        let mut der = ED25519_SPKI_PREFIX.to_vec();
+        der.extend_from_slice(k.public_key().as_ref());
+        format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", base64::engine::general_purpose::STANDARD.encode(&der))
+    }
+
+    #[test]
+    fn sphere_auth_a_key_file_may_list_several_keys() {
+        let (old, new, stranger) = (pair(), pair(), pair());
+        let both = ed25519_from_pem(&format!("{}{}", pem_of(&old), pem_of(&new))).unwrap();
+        assert_eq!(both.len(), 64);
+        assert!(verify(&both, &mint(&old, &me()), HOST, 1030.0, false).is_some());
+        assert!(verify(&both, &mint(&new, &me()), HOST, 1030.0, false).is_some());
+        assert!(verify(&both, &mint(&stranger, &me()), HOST, 1030.0, false).is_none());
+        // A block that is not an Ed25519 key is skipped; the others still count.
+        let junk = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n";
+        assert_eq!(ed25519_from_pem(&format!("{junk}{}", pem_of(&new))).unwrap().len(), 32);
+        // Never more than MAX_KEYS, and a key list of the wrong length is refused.
+        let many: String = (0..10).map(|_| pem_of(&pair())).collect();
+        assert_eq!(ed25519_from_pem(&many).unwrap().len(), 32 * MAX_KEYS);
+        assert!(verify(&both[..40], &mint(&old, &me()), HOST, 1030.0, false).is_none());
+        assert!(verify(&[], &mint(&old, &me()), HOST, 1030.0, false).is_none());
     }
 }
