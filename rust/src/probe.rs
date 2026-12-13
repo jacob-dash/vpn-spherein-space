@@ -183,7 +183,7 @@ fn listening(port: u16) -> bool {
 
 /// `spawn` starts the pinned sing-box with these arguments (checked against bin.sha256 and
 /// put in the panel's job, so it can't outlive the panel).
-pub fn test_remote(state: &Map<String, Value>, paths: &Paths, spawn: &dyn Fn(&[String]) -> Result<Child, String>) -> Value {
+pub fn test_remote(uuid: &str, ws_path: &str, paths: &Paths, spawn: &dyn Fn(&[String]) -> Result<Child, String>) -> Value {
     let started = now_iso();
     let fail = |e: String| json!({ "exit": "remote", "ok": false, "started": started, "error": e });
     let port = match free_port() { Ok(p) => p, Err(e) => return fail(e.to_string()) };
@@ -191,9 +191,9 @@ pub fn test_remote(state: &Map<String, Value>, paths: &Paths, spawn: &dyn Fn(&[S
     let cfg = json!({
         "log": { "level": "error" },
         "inbounds": [{ "type": "socks", "listen": "127.0.0.1", "listen_port": port }],
-        "outbounds": [{ "type": "vless", "server": HOST, "server_port": 443, "uuid": state.get("users").and_then(|u| u.get("auto")).cloned().unwrap_or(Value::Null),
+        "outbounds": [{ "type": "vless", "server": HOST, "server_port": 443, "uuid": uuid,
             "tls": { "enabled": true, "server_name": HOST, "alpn": ["http/1.1"], "utls": { "enabled": true, "fingerprint": "chrome" } },
-            "transport": { "type": "ws", "path": state.get("wsPath").cloned().unwrap_or(Value::Null), "headers": { "Host": HOST }, "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } }],
+            "transport": { "type": "ws", "path": ws_path, "headers": { "Host": HOST }, "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } }],
     });
     // It holds a UUID and the secret path: written whole, and removed again in every case
     // (and at the next start, if the panel died in between).

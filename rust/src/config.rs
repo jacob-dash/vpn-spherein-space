@@ -109,6 +109,8 @@ impl Paths {
     pub fn torrc(&self) -> String { join(&self.data, "torrc") }
     pub fn remote_test(&self) -> String { join(&self.data, "remote-test.json") }
     pub fn children(&self) -> String { join(&self.data, "children.pids") }
+    pub fn history(&self) -> String { join(&self.data, "history.jsonl") }
+    pub fn device_stats(&self) -> String { join(&self.data, "device-stats.json") }
 }
 
 fn rand(n: usize) -> String {
@@ -165,15 +167,17 @@ pub fn load_state(paths: &Paths) -> Result<Map<String, Value>, String> {
     if matches!(s.get("torOverWarp"), None | Some(Value::Null)) {
         s.insert("torOverWarp".into(), Value::Bool(true));
     }
+    crate::devices::migrate(&mut s, crate::util::unix_ms(std::time::SystemTime::now()));
     Ok(s)
 }
 
-// The gateway lets the websocket path through without a portal session. It reads the
-// path from gateway-open.json (its site entry's `openFile`), so the path never sits in its repo.
+// The gateway lets the websocket path (and the subscription addresses) through without a portal
+// session. It reads them from gateway-open.json (its site entry's `openFile`), so they never sit
+// in its repo, and it notices a change within about 2 s.
 pub fn save_state(paths: &Paths, s: &Map<String, Value>) -> std::io::Result<()> {
     fs::create_dir_all(&paths.data)?;
     write_atomic(Path::new(&paths.state()), pretty(&Value::Object(s.clone())).as_bytes())?;
-    let open = json!({ "open": [s.get("wsPath").cloned().unwrap_or(Value::Null)] });
+    let open = json!({ "open": crate::devices::open_paths(s, crate::util::unix_ms(std::time::SystemTime::now())) });
     write_atomic(Path::new(&paths.gateway_open()), (serde_json::to_string(&open).unwrap_or_default() + "\n").as_bytes())
 }
 
@@ -206,13 +210,13 @@ fn uri_component(s: &str) -> String {
     o
 }
 
-pub fn vless_link(s: &Map<String, Value>, profile: &Profile) -> String {
+/// A vless:// link for this UUID on the public path, named "Spherein · <name>".
+pub fn link(s: &Map<String, Value>, uuid: &str, name: &str) -> String {
     let path = format!("{}?ed=2048", str_of(s, "wsPath"));
     let q: Vec<String> = [("encryption", "none"), ("security", "tls"), ("sni", HOST), ("fp", "chrome"), ("alpn", "http/1.1"),
         ("type", "ws"), ("host", HOST), ("path", path.as_str())]
         .iter().map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v))).collect();
-    let uuid = s.get("users").and_then(|u| u.get(profile.name)).and_then(Value::as_str).unwrap_or("undefined");
-    format!("vless://{uuid}@{HOST}:443?{}#{}", q.join("&"), uri_component(&format!("Spherein \u{b7} {}", profile.label)))
+    format!("vless://{uuid}@{HOST}:443?{}#{}", q.join("&"), uri_component(&format!("Spherein \u{b7} {name}")))
 }
 
 // Addresses a remote device must never reach: private, loopback, link-local, CGNAT,
@@ -316,7 +320,7 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         "inbounds": [
             { "type": "vless", "tag": "remote", "listen": "127.0.0.1", "listen_port": ports.vless,
               "users": users,
-              "transport": { "type": "ws", "path": s.get("wsPath").cloned().unwrap_or(Value::Null), "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } },
+              "transport": { "type": "ws", "path": crate::devices::internal_path(s), "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol" } },
             { "type": "mixed", "tag": "local", "listen": "127.0.0.1", "listen_port": ports.local },
             { "type": "socks", "tag": "local-warp", "listen": "127.0.0.1", "listen_port": ports.warp },
             { "type": "socks", "tag": "local-tor", "listen": "127.0.0.1", "listen_port": ports.tor },
@@ -361,6 +365,7 @@ pub fn torrc(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> String {
     if truthy(s.get("torOverWarp")) {
         lines.push(format!("Socks5Proxy 127.0.0.1:{}", ports.warp));
     }
+    lines.extend(crate::tor::torrc_lines(&crate::tor::from_state(s), paths));
     lines.join("\n") + "\n"
 }
 
@@ -380,17 +385,10 @@ pub fn exit_plan(new: &str, old_exit: &str, old_udp: &str) -> Vec<(&'static str,
     plan.into_iter().filter(|(_, n, o)| n != o).collect()
 }
 
-/// A short fingerprint of the connection links, so the page knows when to fetch them again
-/// without the links themselves riding along in every poll.
-pub fn links_id(s: &Map<String, Value>) -> String {
-    let all: Vec<String> = PROFILES.iter().map(|p| vless_link(s, p)).collect();
-    let d = ring::digest::digest(&ring::digest::SHA256, all.join("\n").as_bytes());
-    crate::util::hex(&d.as_ref()[..6])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("sphere-vpn-{name}-{}", std::process::id()));
@@ -440,6 +438,46 @@ mod tests {
         assert_eq!(exit_plan("direct", "warp", "warp"), vec![("exit", "direct".into(), "warp".into())]);
         assert!(exit_plan("warp", "warp", "warp").is_empty());
         assert!(privacy_rank("tor") > privacy_rank("warp") && privacy_rank("warp") > privacy_rank("direct"));
+    }
+
+    // The Node fallback (src/) must keep up with what both panels share: for a state.json the Rust
+    // panel wrote (devices, internal path, settings), Node writes the same sing-box.json, torrc and
+    // links, and its load + save keeps every field it does not know. Runs scripts/parity.mjs in a
+    // throwaway folder; skipped (with a note) where node is not installed.
+    #[test]
+    fn node_fallback_matches() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node_fallback_matches: node not found, skipped");
+            return;
+        }
+        let local = dir("parity").join("sphere-vpn-parity");
+        let data = local.join("sphere-vpn");
+        fs::create_dir_all(&data).unwrap();
+        let paths = Paths { data: data.to_string_lossy().into_owned(), bin: join(&data.to_string_lossy(), "bin"), root: String::new() };
+        fs::write(paths.state(), r#"{"wsPath":"/t/parity-path-aaaaaaaaaaaa","apiSecret":"sec","exit":"tor",
+            "users":{"auto":"11111111-1111-4111-8111-111111111111","warp":"22222222-2222-4222-8222-222222222222","tor":"33333333-3333-4333-8333-333333333333"},
+            "warp":{"id":"x","private_key":"k","peer_public_key":"p","endpoint":"engage.cloudflareclient.com:2408","v4":"172.16.0.2","v6":"fd01::2","reserved":[1,2,3]}}"#).unwrap();
+        // What the Rust panel writes at start, including the new fields.
+        let s = load_state(&paths).unwrap();
+        save_state(&paths, &s).unwrap();
+        let rust_cfg = pretty(&sing_box_config(&s, &LIVE_PORTS, &paths));
+        let rust_torrc = torrc(&s, &LIVE_PORTS, &paths);
+        let rust_link = link(&s, s["users"]["auto"].as_str().unwrap(), PROFILES[0].label);
+
+        let out = Command::new("node").arg(root.join("scripts").join("parity.mjs"))
+            .env("LOCALAPPDATA", local.to_string_lossy().as_ref()).output().unwrap();
+        assert!(out.status.success(), "parity.mjs failed: {}", String::from_utf8_lossy(&out.stderr));
+        let node: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(node["singBox"].as_str().unwrap(), rust_cfg, "sing-box.json differs");
+        assert_eq!(node["torrc"].as_str().unwrap(), rust_torrc, "torrc differs");
+        assert_eq!(node["link"].as_str().unwrap(), rust_link, "link differs");
+        // Node's load + save kept what it does not know.
+        let after = read_state(&paths.state()).unwrap().unwrap();
+        for k in ["devices", "internalPath", "pathRotation", "pathRotatedAt"] {
+            assert_eq!(after.get(k), s.get(k), "Node dropped or changed {k}");
+        }
+        let _ = fs::remove_dir_all(local.parent().unwrap());
     }
 
     #[test]

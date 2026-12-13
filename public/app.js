@@ -4,6 +4,7 @@ const EXITS = {
   warp: { name: 'Cloudflare WARP', short: 'WARP', note: 'Fast · hides you from your network' },
   tor: { name: 'Tor', short: 'Tor', note: 'Anonymous · slower · entered through WARP' },
   direct: { name: 'Direct', short: 'Direct', note: 'Your own connection, no tunnel' },
+  remote: { name: 'Remote path', short: 'Remote', note: 'The whole way a phone goes' },
 };
 const STATE_WORD = { good: 'Good', fair: 'Fair', degraded: 'Problem', down: 'Down' };
 const SHAPE = { good: 'up', fair: 'degraded', degraded: 'degraded', down: 'down' };
@@ -12,24 +13,32 @@ const ICONS = {
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
   qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2h-2zM18 18h2v2h-2zM14 18h2M18 14h2"/>',
   newnym: '<path d="M16 3h5v5M21 3l-7 7M8 21H3v-5M3 21l7-7"/>',
+  sub: '<path d="M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14"/><circle cx="6" cy="18" r="1.5"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
+  renew: '<path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/>',
+  remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>',
 };
 let last = null;
 let busy = false;
 let pendingExit = null;
-// The connection links are fetched on their own (/api/links), only when they changed: the
-// 4-second status poll never carries them.
+// The connection links, subscription addresses and bridge lines are fetched on their own
+// (/api/links), only when they changed: the 4-second status poll never carries them.
 let links = {};
+let bridges = [];
 let linksId = null;
 async function loadLinks() {
   const r = await fetch('/api/links', { cache: 'no-store' });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const j = await r.json();
-  links = Object.fromEntries(j.profiles.map((p) => [p.name, p.link]));
+  links = Object.fromEntries(j.devices.map((d) => [d.id, d]));
+  bridges = j.bridges || [];
   linksId = j.linksId;
+  fillTor();
 }
-async function linkFor(p) {
-  if (!links[p.name] || (last && last.linksId !== linksId)) await loadLinks();
-  return links[p.name];
+async function linkFor(d) {
+  if (!links[d.id] || (last && last.linksId !== linksId)) await loadLinks();
+  if (!links[d.id]) throw new Error('device not found');
+  return links[d.id];
 }
 
 function el(tag, attrs = {}, ...kids) {
@@ -44,21 +53,34 @@ function el(tag, attrs = {}, ...kids) {
   n.append(...kids.flat().filter((k) => k != null && k !== false));
   return n;
 }
+const SVG = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs = {}) {
+  const n = document.createElementNS(SVG, tag);
+  // style through the CSSOM: the page's CSP refuses style attributes.
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null) continue;
+    if (k === 'style') for (const [p, val] of Object.entries(v)) n.style.setProperty(p, val);
+    else n.setAttribute(k, v);
+  }
+  return n;
+}
 function icon(name) {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
-  s.setAttribute('stroke-width', '2'); s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
+  const s = svg('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
   s.innerHTML = ICONS[name];
   return s;
 }
 const iconBtn = (name, title, onclick, extra = {}) =>
-  el('button', { type: 'button', class: `icon-btn ${extra.spin ? 'spin' : ''}`, title, 'aria-label': title, disabled: extra.disabled,
+  el('button', { type: 'button', class: `icon-btn ${extra.spin ? 'spin' : ''} ${extra.cls || ''}`, title, 'aria-label': title, disabled: extra.disabled,
     onclick: (e) => { e.stopPropagation(); onclick(); } }, icon(name));
 const shape = (cls) => el('i', { class: `shape ${cls || ''}` });
-const ago = (iso) => {
-  if (!iso) return 'never';
-  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+const ago = (t) => {
+  if (!t) return 'never';
+  const s = Math.max(0, (Date.now() - new Date(t)) / 1000);
   return s < 60 ? 'just now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`;
+};
+const until = (t) => {
+  const s = (new Date(t) - Date.now()) / 1000;
+  return s < 3600 ? `${Math.max(1, Math.round(s / 60))} min` : s < 86400 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} d`;
 };
 const bytes = (n) => {
   if (n == null) return '–';
@@ -84,9 +106,11 @@ async function post(path, body = {}) {
 }
 async function act(fn, ok) {
   busy = true;
-  try { await fn(); if (ok) toast(ok); } catch (e) { toast(`Failed: ${e.message}`); }
+  let done = false;
+  try { await fn(); done = true; if (ok) toast(ok); } catch (e) { toast(`Failed: ${e.message}`); }
   busy = false;
   refresh();
+  return done;
 }
 const test = (exit) => act(() => post('/api/test', { exit }), exit === 'all' ? 'Testing everything…' : 'Test started');
 
@@ -98,13 +122,13 @@ function summary(s, exit) {
   const r = s.results[exit];
   const rem = s.results.remote;
   const t = s.traffic;
-  const devices = t.remoteProfiles?.length || 0;
+  const active = s.devices.filter((d) => d.open > 0).length;
   $('summary').replaceChildren(
     stat('Default exit', [el('i', { class: 'swatch' }), EXITS[exit].name], 'Pick another under Exits', { style: { '--c': `var(--${exit})` } }),
     stat('You appear as', r?.ok ? el('code', { text: r.ip }) : '–', r?.ok ? `${place(r)}${r.mbps != null ? ` · ${r.mbps} Mbps` : ''}` : r ? r.error : 'Not tested yet'),
     stat('Remote access', [shape(rem ? (rem.ok ? 'up' : 'down') : ''), rem ? (rem.ok ? 'Working' : 'Failing') : 'Untested'],
       rem?.ok ? `vpn.spherein.space · ${rem.latencyMs} ms` : rem ? rem.error : 'Checks run every 30 min'),
-    stat('Traffic', t.error ? '–' : `↓ ${bytes(t.down)}`, t.error ? t.error : `↑ ${bytes(t.up)} · ${devices ? `${devices} device profile${devices > 1 ? 's' : ''} active` : 'no devices active'}`),
+    stat('Traffic', t.error ? '–' : `↓ ${bytes(t.down)}`, t.error ? t.error : `↑ ${bytes(t.up)} · ${active ? `${active} device${active > 1 ? 's' : ''} connected` : 'no devices connected'}`),
   );
 }
 
@@ -144,30 +168,190 @@ function exitRow(id, s, selected) {
   r && !r.ok ? el('div', { class: 'error', text: r.error }) : null);
 }
 
-// --------------------------------------------------------------- profiles ----
-function profileRow(p) {
-  return el('div', { class: 'profile', style: { '--c': p.name === 'auto' ? 'var(--accent)' : `var(--${p.name})` } },
+// ---------------------------------------------------------------- devices ----
+const profileColor = (p) => (p === 'auto' ? 'var(--accent)' : `var(--${p})`);
+function deviceRow(d) {
+  const use = d.open > 0 ? `connected (${d.open})` : `seen ${ago(d.lastSeen)}`;
+  const traffic = d.up || d.down ? ` · ↓ ${bytes(d.down)} ↑ ${bytes(d.up)}` : '';
+  return el('div', { class: 'profile', style: { '--c': profileColor(d.profile) } },
     el('i', { class: 'swatch' }),
-    el('div', {}, el('div', { class: 'name', text: p.label }), el('div', { class: 'note', text: p.note })),
+    el('div', { class: 'device-main' },
+      el('div', { class: 'name' }, d.name, d.open > 0 ? shape('up') : null),
+      el('div', { class: 'note', text: `${d.label} · ${use}${traffic}` })),
     el('div', { class: 'actions' },
-      iconBtn('copy', `Copy ${p.label} link`, () => withLink(p, (link) => copy(link, `${p.label} link copied`))),
-      iconBtn('qr', `Show ${p.label} QR code`, () => withLink(p, (link) => showQr(p, link)))));
+      iconBtn('sub', `Copy ${d.name} subscription address`, () => withLink(d, (l) => copy(l.sub, 'Subscription address copied'))),
+      iconBtn('copy', `Copy ${d.name} link`, () => withLink(d, (l) => copy(l.link, `${d.name} link copied`))),
+      iconBtn('qr', `Show ${d.name} QR code`, () => withLink(d, (l) => showQr(d, l))),
+      iconBtn('edit', `Rename ${d.name}`, () => {
+        const name = prompt('Device name', d.name);
+        if (name && name.trim() && name !== d.name) act(() => post('/api/devices', { action: 'rename', id: d.id, name }), 'Renamed');
+      }),
+      iconBtn('renew', `New link for ${d.name}`, () => {
+        if (confirm(`Make a new link for ${d.name}? Its old link and subscription address stop working at once.`)) {
+          act(() => post('/api/devices', { action: 'renew', id: d.id }), `New link for ${d.name}. Import it on that device.`);
+        }
+      }),
+      iconBtn('remove', `Remove ${d.name}`, () => {
+        if (confirm(`Remove ${d.name}? Its link stops working at once.`)) act(() => post('/api/devices', { action: 'remove', id: d.id }), `${d.name} removed`);
+      }, { cls: 'danger' })));
 }
-async function withLink(p, fn) {
-  try { fn(await linkFor(p)); } catch (e) { toast(`Failed: ${e.message}`); }
+async function withLink(d, fn) {
+  try { fn(await linkFor(d)); } catch (e) { toast(`Failed: ${e.message}`); }
 }
 async function copy(text, msg) {
-  try { await navigator.clipboard.writeText(text); toast(msg); } catch { prompt('Copy this link:', text); }
+  try { await navigator.clipboard.writeText(text); toast(msg); } catch { prompt('Copy this:', text); }
 }
-function showQr(p, link) {
-  $('qr-title').textContent = p.label;
+function showQr(d, l, which = 'link') {
+  $('qr-title').textContent = d.name;
   const box = $('qr'); box.replaceChildren();
+  const text = which === 'link' ? l.link : l.sub;
   if (typeof qrcode === 'function') {
-    const q = qrcode(0, 'M'); q.addData(link); q.make();
+    const q = qrcode(0, 'M'); q.addData(text); q.make();
     box.innerHTML = q.createSvgTag({ cellSize: 4, margin: 0, scalable: true });
   } else box.textContent = 'QR library failed to load.';
-  $('qr-dialog').showModal();
+  $('qr-note').textContent = which === 'link' ? 'In your VPN app, choose “Add from QR code”.' : 'Scan as a subscription: the app keeps the link up to date by itself.';
+  $('qr-switch').textContent = which === 'link' ? 'Show the subscription address instead' : 'Show the link instead';
+  $('qr-switch').onclick = () => showQr(d, l, which === 'link' ? 'sub' : 'link');
+  if (!$('qr-dialog').open) $('qr-dialog').showModal();
 }
+function devices(s) {
+  const key = JSON.stringify(s.devices.map((d) => [d.id, d.name, d.profile, d.open, d.lastSeen && Math.floor(d.lastSeen / 60000), d.up, d.down]));
+  if ($('profiles').dataset.key !== key) {
+    $('profiles').dataset.key = key;
+    $('profiles').replaceChildren(...(s.devices.length ? s.devices.map(deviceRow) : [el('p', { class: 'hint', text: 'No devices yet. Add one below.' })]));
+  }
+  $('devices-sub').textContent = `${s.devices.length} of ${s.maxDevices} · one link per device`;
+  const sel = $('new-profile');
+  if (!sel.options.length) sel.replaceChildren(...s.profiles.map((p) => el('option', { value: p.name, text: p.label })));
+  $('add-device').querySelector('button').disabled = s.devices.length >= s.maxDevices;
+}
+
+// ---------------------------------------------------------------- history ----
+// Small multiples, one chart per exit and one measure at a time (never two scales in one chart).
+let history = null;
+let historyAt = 0;
+let measure = 'mbps';
+let wasTesting = false;
+async function loadHistory() {
+  const r = await fetch('/api/history', { cache: 'no-store' });
+  if (!r.ok) return;
+  history = await r.json();
+  historyAt = Date.now();
+  drawHistory();
+}
+const tip = el('div', { class: 'chart-tip', role: 'status' });
+document.body.append(tip);
+function chart(id, rows) {
+  const W = 320; const H = 96; const P = { l: 34, r: 8, t: 8, b: 18 };
+  const now = Date.now(); const from = now - 7 * 864e5;
+  const k = measure === 'mbps' ? 3 : 2;
+  const vals = rows.filter((x) => x[1] && x[k] != null).map((x) => x[k]);
+  const max = Math.max(1, ...vals) * 1.1;
+  const x = (t) => P.l + ((t - from) / (now - from)) * (W - P.l - P.r);
+  const y = (v) => H - P.b - (v / max) * (H - P.t - P.b);
+  const s = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chart', role: 'img', 'aria-label': `${EXITS[id].name} ${measure === 'mbps' ? 'speed' : 'response time'}, last 7 days` });
+  for (const v of [0, max / 2]) {
+    s.append(svg('line', { x1: P.l, x2: W - P.r, y1: y(v), y2: y(v), class: 'grid' }));
+    const t = svg('text', { x: P.l - 4, y: y(v) + 3, class: 'axis', 'text-anchor': 'end' }); t.textContent = Math.round(v); s.append(t);
+  }
+  for (let d = 0; d <= 7; d += 7) {
+    const t = svg('text', { x: x(from + d * 864e5), y: H - 4, class: 'axis', 'text-anchor': d ? 'end' : 'start' });
+    t.textContent = d ? 'now' : '7 d ago'; s.append(t);
+  }
+  // Line through passing tests; a gap where a test failed.
+  let dpath = ''; let pen = false;
+  for (const r of rows) {
+    if (r[1] && r[k] != null) { dpath += `${pen ? 'L' : 'M'}${x(r[0]).toFixed(1)},${y(r[k]).toFixed(1)}`; pen = true; } else pen = false;
+  }
+  s.append(svg('path', { d: dpath, class: 'line', style: { stroke: `var(--${id})` } }));
+  // Failed tests: a square on the baseline in the reserved "down" color, with a label in the tooltip.
+  for (const r of rows.filter((q) => !q[1])) s.append(svg('rect', { x: x(r[0]) - 3, y: H - P.b - 3, width: 6, height: 6, rx: 1, class: 'fail' }));
+  const cross = svg('line', { y1: P.t, y2: H - P.b, class: 'cross', visibility: 'hidden' });
+  const dot = svg('circle', { r: 4, class: 'dot', style: { fill: `var(--${id})` }, visibility: 'hidden' });
+  s.append(cross, dot);
+  const hit = svg('rect', { x: P.l, y: 0, width: W - P.l - P.r, height: H, fill: 'transparent' });
+  s.append(hit);
+  const hide = () => { tip.classList.remove('show'); cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); };
+  hit.addEventListener('pointerleave', hide);
+  hit.addEventListener('pointermove', (e) => {
+    if (!rows.length) return;
+    const b = s.getBoundingClientRect();
+    const t = from + ((e.clientX - b.left) / b.width * W - P.l) / (W - P.l - P.r) * (now - from);
+    const r = rows.reduce((a, q) => (Math.abs(q[0] - t) < Math.abs(a[0] - t) ? q : a));
+    cross.setAttribute('x1', x(r[0])); cross.setAttribute('x2', x(r[0])); cross.setAttribute('visibility', 'visible');
+    if (r[1] && r[k] != null) { dot.setAttribute('cx', x(r[0])); dot.setAttribute('cy', y(r[k])); dot.setAttribute('visibility', 'visible'); } else dot.setAttribute('visibility', 'hidden');
+    tip.textContent = `${new Date(r[0]).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })} · ${r[1] ? `${r[3] ?? '–'} Mbps · ${r[2] ?? '–'} ms` : 'failed'}`;
+    tip.style.left = `${e.clientX}px`; tip.style.top = `${b.top + window.scrollY - 6}px`;
+    tip.classList.add('show');
+  });
+  return s;
+}
+function drawHistory() {
+  if (!history) return;
+  const ids = ['warp', 'tor', 'direct', 'remote'];
+  if (measure === 'table') {
+    const rows = ids.flatMap((id) => (history[id] || []).map((r) => [id, ...r])).sort((a, b) => b[1] - a[1]).slice(0, 60);
+    $('history').replaceChildren(el('div', { class: 'table-wrap' }, el('table', { class: 'hist-table' },
+      el('thead', {}, el('tr', {}, ...['When', 'Exit', 'Result', 'Mbps', 'ms'].map((h) => el('th', { text: h })))),
+      el('tbody', {}, ...rows.map(([id, t, ok, ms, mbps]) => el('tr', {},
+        el('td', { text: new Date(t).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) }),
+        el('td', { text: EXITS[id].short }), el('td', {}, shape(ok ? 'up' : 'down'), ok ? ' Passed' : ' Failed'),
+        el('td', { text: ok && mbps != null ? mbps : '–' }), el('td', { text: ok && ms != null ? ms : '–' })))))));
+    return;
+  }
+  $('history').replaceChildren(...ids.filter((id) => measure === 'ms' || id !== 'remote').map((id) => {
+    const rows = history[id] || [];
+    const failed = rows.filter((r) => !r[1]).length;
+    return el('div', { class: 'hist' },
+      el('div', { class: 'hist-head' }, el('i', { class: 'swatch', style: { '--c': `var(--${id})` } }), el('b', { text: EXITS[id].name }),
+        el('span', { class: 'sub', text: rows.length ? `${rows.length} tests${failed ? ` · ${failed} failed` : ''}` : 'No tests yet' })),
+      chart(id, rows));
+  }));
+}
+for (const b of document.querySelectorAll('.seg button')) {
+  b.addEventListener('click', () => {
+    measure = b.dataset.m;
+    for (const o of document.querySelectorAll('.seg button')) o.classList.toggle('on', o === b);
+    drawHistory();
+  });
+}
+
+// --------------------------------------------------------------- settings ----
+let torFilled = false;
+function fillTor() {
+  if (torFilled || !last || !linksId) return;   // bridge lines come with the links
+  $('tor-countries').value = (last.settings.torCountries || []).join(', ');
+  $('tor-bridges').value = bridges.join('\n');
+  torFilled = true;
+}
+function settings(s) {
+  const st = s.settings;
+  if (document.activeElement !== $('path-rotation') && !$('path-form').dataset.dirty) $('path-rotation').value = st.pathRotation;
+  const parts = [`Tunnel address moved ${ago(st.pathMovedAt)}`];
+  if (st.oldPathUntil) parts.push(`old one works ${until(st.oldPathUntil)} more`);
+  parts.push(st.torCountries.length ? `Tor exits in ${st.torCountries.join(', ').toUpperCase()}` : 'Tor exits anywhere');
+  if (st.bridges) parts.push(`${st.bridges} bridge${st.bridges > 1 ? 's' : ''}`);
+  $('settings-sub').textContent = parts.join(' · ');
+  fillTor();
+}
+$('path-rotation').addEventListener('change', () => { $('path-form').dataset.dirty = '1'; });
+$('path-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  act(() => post('/api/settings', { pathRotation: $('path-rotation').value }), 'Saved').then(() => { delete $('path-form').dataset.dirty; });
+});
+$('move-path').addEventListener('click', () => {
+  if (confirm('Move the tunnel address now? Devices with an imported link stop working in a day; subscriptions follow by themselves.')) {
+    act(() => post('/api/rotate', { scope: 'path' }), 'Tunnel address moved. The old one works for a day.');
+  }
+});
+$('tor-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const countries = $('tor-countries').value.split(/[\s,]+/).filter(Boolean);
+  const lines = $('tor-bridges').value.split('\n').map((l) => l.trim()).filter(Boolean);
+  act(() => post('/api/tor', { countries, bridges: lines }), 'Tor settings applied').then((ok) => {
+    if (ok) { torFilled = false; links = {}; linksId = null; }
+  });
+});
 
 // ---------------------------------------------------------------- details ----
 const facts = (target, rows) => $(target).replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', {}, v)]));
@@ -190,7 +374,7 @@ function render(s) {
   const exit = pendingExit || s.exit;
   const h = s.health;
   const overall = !h.singbox || !h.tor ? 'down' : h.ok ? 'up' : 'degraded';
-  const word = { up: null, degraded: h.torBootstrap < 100 ? `Tor starting ${h.torBootstrap}%` : 'Something needs attention', down: 'Engine restarting' }[overall];
+  const word = { up: null, degraded: h.reason || 'Something needs attention', down: h.reason || 'Engine restarting' }[overall];
   $('exits-sub').textContent = s.testing ? 'Testing…' : word || 'Choose where your traffic comes out';
   $('exits-sub').style.color = word && !s.testing ? `var(--${overall})` : '';
   $('test-all').disabled = s.testing;
@@ -198,12 +382,8 @@ function render(s) {
   document.title = overall === 'up' ? 'VPN' : `VPN · ${word}`;
   summary(s, exit);
   $('exits').replaceChildren(...['warp', 'tor', 'direct'].map((id) => exitRow(id, s, id === exit)));
-  const key = s.profiles.map((p) => p.name).join('|');
-  if ($('profiles').dataset.key !== key) {
-    $('profiles').dataset.key = key;
-    $('profiles').replaceChildren(...s.profiles.map(profileRow));
-  }
-  // New links (rotated here or in another tab): drop the old ones; the next copy fetches them.
+  devices(s);
+  // New links (changed here or in another tab): drop the old ones; the next copy fetches them.
   if (linksId && s.linksId !== linksId) { links = {}; linksId = null; }
   // Fetched ahead (once per change), so a copy runs straight from the click: Safari only lets a
   // page write the clipboard while the click is still current.
@@ -211,7 +391,11 @@ function render(s) {
     loadLinks.busy = true;
     loadLinks().catch(() => {}).finally(() => { loadLinks.busy = false; });
   }
+  settings(s);
   details(s);
+  // History: when a test run ends, and every 10 minutes.
+  if ((wasTesting && !s.testing) || Date.now() - historyAt > 6e5) loadHistory().catch(() => {});
+  wasTesting = s.testing;
 }
 
 async function refresh() {
@@ -229,9 +413,16 @@ async function refresh() {
 $('test-all').append(icon('test'));
 $('test-all').addEventListener('click', () => test('all'));
 $('rotate').addEventListener('click', () => {
-  if (confirm('Make new links for every profile? Devices using the old links stop working until you import the new ones.')) {
-    act(() => post('/api/rotate'), 'New links made. Import them on your devices.');
+  if (confirm('Replace every link, every subscription address and the tunnel address? Use this if a link leaked. Every device stops working until you set it up again.')) {
+    act(() => post('/api/rotate', { scope: 'all' }), 'Everything replaced. Set your devices up again.');
   }
+});
+$('add-device').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('new-name').value.trim();
+  if (!name) { $('new-name').focus(); return; }
+  act(() => post('/api/devices', { action: 'add', name, profile: $('new-profile').value }), `${name} added. Copy its subscription address or link.`)
+    .then((ok) => { if (ok) $('new-name').value = ''; });
 });
 refresh();
 setInterval(refresh, 4000);

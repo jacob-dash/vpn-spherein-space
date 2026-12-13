@@ -13,10 +13,13 @@
 
 mod auth;
 mod config;
+mod devices;
+mod history;
 mod owners;
 mod probe;
 mod sphere_auth;
 mod sphere_kit;
+mod tor;
 mod util;
 
 use std::collections::HashMap;
@@ -36,6 +39,7 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 
 use config::{join, Paths, Ports, EXITS, HOST, PROFILES};
+use devices::SELFTEST;
 use probe::NO_WINDOW;
 use util::{iso, now_iso, pretty, spawn_thread, truthy};
 
@@ -164,6 +168,51 @@ struct Tunnels {
     pending_by_ip: HashMap<String, usize>,
 }
 
+/// An open tunnel: whose it is (known once its VLESS request was read), its byte counts, and its
+/// two sockets, so revoking a device can close its tunnels at once.
+struct Live {
+    device: Arc<OnceLock<String>>,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    proven: Arc<AtomicBool>,
+    client: TcpStream,
+    upstream: TcpStream,
+}
+impl Live {
+    fn close(&self) {
+        abort(&self.client);
+        abort(&self.upstream);
+    }
+}
+
+#[repr(C)]
+struct Linger { onoff: u16, linger: u16 }
+#[link(name = "ws2_32")]
+extern "system" {
+    fn setsockopt(s: usize, level: i32, name: i32, val: *const c_void, len: i32) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn CancelIoEx(handle: *mut c_void, overlapped: *mut c_void) -> i32;
+}
+
+// Ends a connection now, even while another thread is blocked writing to it. shutdown() alone
+// does neither on Windows: the FIN waits behind data the other side is slow to read, and a
+// blocked send stays blocked (up to STALL). So: no linger (the close becomes a reset), the
+// blocked send cancelled (the clone shares the socket the tunnel's threads use), then shutdown.
+fn abort(s: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    let raw = s.as_raw_socket();
+    let l = Linger { onoff: 1, linger: 0 };
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_LINGER: i32 = 0x0080;
+    unsafe {
+        setsockopt(raw as usize, SOL_SOCKET, SO_LINGER, &l as *const Linger as *const c_void, std::mem::size_of::<Linger>() as i32);
+        CancelIoEx(raw as usize as *mut c_void, std::ptr::null_mut());
+    }
+    let _ = s.shutdown(Shutdown::Both);
+}
+
 struct App {
     ports: Ports,
     paths: Paths,
@@ -173,6 +222,11 @@ struct App {
     tor_progress: AtomicU32,
     testing: AtomicBool,
     tunnels: Mutex<Tunnels>,
+    live: Mutex<HashMap<u64, Live>>,
+    next_tunnel: AtomicU64,
+    selftest: Mutex<Option<[u8; 16]>>,   // the remote test's one-off UUID, while it runs
+    stats: Mutex<Map<String, Value>>,    // per device: lastSeen, connects, up, down (device-stats.json)
+    stats_dirty: AtomicBool,
     mutate: Mutex<()>,   // one state-changing request at a time
     started: Instant,
     pinned: Vec<(String, String)>,   // file -> sha256, from bin.sha256
@@ -338,7 +392,8 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
             let mut i = lock(&p.info);
             i.running = false;
             i.last_exit = Some((if i.killed { None } else { code }, now_iso()));
-            // A deliberate kill (new links) restarts at once and doesn't count as a crash.
+            // A deliberate kill restarts at once and doesn't count as a crash. (Nothing kills it on
+            // purpose since links and paths change in the panel without a restart.)
             if i.expect_exit {
                 i.expect_exit = false;
                 None
@@ -368,15 +423,6 @@ fn tor_line(line: &str) {
         if !digits.is_empty() && rest[digits.len()..].starts_with('%') {
             if let Ok(n) = digits.parse::<u32>() { app().tor_progress.store(n, Ordering::Relaxed); }
         }
-    }
-}
-
-// Ends a supervised child on purpose; the supervisor starts it again at once.
-fn kill_expected(p: &Proc) {
-    let h = lock(&p.handle);
-    if let Some(handle) = *h {
-        { let mut i = lock(&p.info); i.expect_exit = true; i.killed = true; }
-        unsafe { TerminateProcess(handle as *mut core::ffi::c_void, 1); }
     }
 }
 
@@ -549,28 +595,63 @@ fn set_exit(exit: &str) -> Result<(), String> {
     Ok(())
 }
 
-// New UUIDs for every profile and a new websocket path: every device must import its link
-// again. The gateway picks the new path up from gateway-open.json. Nothing changes in memory
-// until both files are written; a failed sing-box.json write puts state.json back.
-fn rotate_links() -> Result<(), String> {
+// A change to state.json. `f` works on a copy; memory changes only once the file (and
+// gateway-open.json) is written, so a failed write changes nothing. One change at a time.
+enum Fail {
+    Bad(&'static str),   // the request: answered 400 with this text
+    Internal(String),    // logged, answered 500
+}
+impl From<&'static str> for Fail {
+    fn from(e: &'static str) -> Fail { Fail::Bad(e) }
+}
+
+fn change<T>(f: impl FnOnce(&mut Map<String, Value>) -> Result<T, Fail>) -> Result<T, Fail> {
     let a = app();
     let _one = lock(&a.mutate);
-    let old = lock(&a.state).clone();
-    let mut st = old.clone();
-    if !matches!(st.get("users"), Some(Value::Object(_))) { st.insert("users".into(), json!({})); }
-    if let Some(Value::Object(users)) = st.get_mut("users") {
-        for pr in PROFILES.iter() { users.insert(pr.name.into(), Value::from(util::uuid_v4())); }
-    }
-    st.insert("wsPath".into(), Value::from(config::new_ws_path()));
-    config::save_state(&a.paths, &st).map_err(|e| format!("cannot save state.json: {e}"))?;
-    let cfg = pretty(&config::sing_box_config(&st, &a.ports, &a.paths));
-    if let Err(e) = sphere_kit::write_atomic(std::path::Path::new(&a.paths.sing_box_json()), cfg.as_bytes()) {
-        if let Err(e2) = config::save_state(&a.paths, &old) { log!("ROTATE: could not put state.json back either: {e2}"); }
-        return Err(format!("cannot write sing-box.json: {e}"));
-    }
+    let mut st = lock(&a.state).clone();
+    let out = f(&mut st)?;
+    config::save_state(&a.paths, &st).map_err(|e| Fail::Internal(format!("cannot save state.json: {e}")))?;
     *lock(&a.state) = st;
-    kill_expected(&a.procs[0]);   // the supervisor starts it again with the new users
-    Ok(())
+    Ok(out)
+}
+
+/// Closes the open tunnels of one device (None: of every device).
+fn close_tunnels(device: Option<&str>) -> usize {
+    let live = lock(&app().live);
+    let mut n = 0;
+    for t in live.values() {
+        if device.is_none() || t.device.get().map(String::as_str) == device { t.close(); n += 1; }
+    }
+    n
+}
+
+fn device_exists(id: &str) -> bool {
+    id == SELFTEST || devices::list(&lock(&app().state)).iter().any(|d| d.get("id").and_then(Value::as_str) == Some(id))
+}
+
+fn device_name(id: &str) -> String {
+    devices::list(&lock(&app().state)).iter().find(|d| d.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(|d| d.get("name").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| id.to_string())
+}
+
+// Tor settings: checked, applied to the running Tor first (so a line Tor refuses changes nothing),
+// then saved and written to torrc for the next start. Bridges need the pinned lyrebird.exe.
+fn set_tor(t: tor::Settings) -> Result<(), Fail> {
+    let a = app();
+    if !t.bridges.is_empty() {
+        verify_binary(&a.paths, &a.pinned, &tor::lyrebird(&a.paths)).map_err(|_| Fail::Bad("lyrebird.exe failed its integrity check"))?;
+    }
+    change(|st| {
+        if lock(&a.procs[1].info).running {
+            tor::control(&a.paths, a.ports.tor_control, &tor::control_commands(&t, &a.paths)).map_err(|e| {
+                log!("Tor refused the new settings: {e}");
+                Fail::Bad("Tor refused these settings; the details are in server.log")
+            })?;
+        }
+        tor::to_state(st, &t);
+        sphere_kit::write_atomic(std::path::Path::new(&a.paths.torrc()), config::torrc(st, &a.ports, &a.paths).as_bytes())
+            .map_err(|e| Fail::Internal(format!("cannot write torrc: {e}")))
+    })
 }
 
 // ------------------------------------------------------------------ tests ----
@@ -585,10 +666,16 @@ fn test_ok(r: &Value) -> bool { r.get("ok").and_then(Value::as_bool).unwrap_or(f
 fn test_once(e: &str) -> Value {
     let a = app();
     if e == "remote" {
-        // The throwaway client is the pinned sing-box too: checked like every other start.
-        let state = lock(&a.state).clone();
+        // The throwaway client is the pinned sing-box too: checked like every other start. It
+        // uses a one-off UUID that the panel admits only while this test runs (as the Default
+        // exit profile), so no device's link is written to disk for it.
+        let uuid = util::uuid_v4();
+        *lock(&a.selftest) = devices::parse_uuid(&uuid);
+        let path = lock(&a.state).get("wsPath").and_then(Value::as_str).unwrap_or("").to_string();
         let sb = join(&a.paths.bin, "sing-box.exe");
-        probe::test_remote(&state, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text))
+        let r = probe::test_remote(&uuid, &path, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text));
+        *lock(&a.selftest) = None;
+        r
     } else {
         probe::test_exit(e, &a.ports)
     }
@@ -605,6 +692,7 @@ fn run_list(list: &[String]) -> Option<Vec<String>> {
     let a = app();
     if a.testing.swap(true, Ordering::SeqCst) { return None; }   // a run is already under way
     let mut failed = Vec::new();
+    let mut past = Vec::new();
     for e in list.iter().map(String::as_str) {
         let tp = a.tor_progress.load(Ordering::Relaxed);
         if e == "tor" && tp < 100 {
@@ -639,10 +727,12 @@ fn run_list(list: &[String]) -> Option<Vec<String>> {
             log!("test {e}: {}{retried}", show("error", "undefined"));
             failed.push(e.to_string());
         }
+        past.push(history::line(now_ms(), e, &r));
         lock(&a.results).insert(e.to_string(), r);
     }
     let text = pretty(&Value::Object(lock(&a.results).clone()));
     let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.results()), text.as_bytes());
+    history::append(&a.paths.history(), &past);
     a.testing.store(false, Ordering::SeqCst);
     Some(failed)
 }
@@ -679,26 +769,60 @@ fn scheduler() {
 
 fn new_tor_identity() -> Result<(), String> {
     let a = app();
-    let cookie = fs::read(join(&join(&a.paths.data, "tor-data"), "control_auth_cookie")).map_err(|e| e.to_string())?;
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], a.ports.tor_control)), Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    let timed = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "Tor control port timed out".to_string(),
-        _ => e.to_string(),
-    };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    s.write_all(format!("AUTHENTICATE {}\r\nSIGNAL NEWNYM\r\n", util::hex(&cookie)).as_bytes()).map_err(timed)?;
-    let mut out = String::new();
-    let mut chunk = [0u8; 1024];
+    tor::control(&a.paths, a.ports.tor_control, &["SIGNAL NEWNYM".to_string()])
+}
+
+// Once a minute: save the device counters if they changed, drop a previous tunnel path whose grace
+// ran out, and move the public path when a scheduled move is due. None of this restarts anything.
+fn housekeeping() {
+    let a = app();
     loop {
-        let n = s.read(&mut chunk).map_err(timed)?;
-        if n == 0 { return Err("Tor control port closed the connection".into()); }
-        out.push_str(&String::from_utf8_lossy(&chunk[..n]));
-        let refused = out.lines().any(|l| { let b = l.as_bytes(); b.len() >= 4 && b[0] == b'5' && b[1].is_ascii_digit() && b[2].is_ascii_digit() && b[3] == b' ' });
-        if refused { return Err(out.trim().to_string()); }
-        if out.lines().filter(|l| l.starts_with("250 ")).count() >= 2 { return Ok(()); }
-        if out.len() > 65_536 { return Err("Tor control port answered too much".into()); }
+        std::thread::sleep(Duration::from_secs(60));
+        if a.stats_dirty.swap(false, Ordering::SeqCst) { save_stats(); }
+        let now = now_ms();
+        let st = lock(&a.state).clone();
+        if devices::prev_expired(&st, now) {
+            match change(|s| { devices::drop_prev(s); Ok(()) }) {
+                Ok(()) => log!("the previous tunnel path's grace period ended; it no longer works"),
+                Err(e) => log!("could not drop the previous tunnel path: {}", fail_msg(e)),
+            }
+        }
+        if devices::rotation_due(&st, now) {
+            let grace = devices::rotation_ms(&st);
+            match change(|s| { devices::move_path(s, now, grace); Ok(()) }) {
+                Ok(()) => log!("moved the public tunnel path on schedule; the old one works for {} more hours", grace.unwrap_or(0) / 3_600_000),
+                Err(e) => log!("could not move the tunnel path on schedule: {}", fail_msg(e)),
+            }
+        }
     }
+}
+
+fn fail_msg(e: Fail) -> String {
+    match e { Fail::Bad(m) => m.to_string(), Fail::Internal(m) => m }
+}
+
+fn save_stats() {
+    let a = app();
+    let ids: Vec<String> = devices::list(&lock(&a.state)).iter().filter_map(|d| d.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+    let mut s = lock(&a.stats);
+    s.retain(|k, _| ids.contains(k));
+    let text = Value::Object(s.clone()).to_string();
+    drop(s);
+    let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.device_stats()), text.as_bytes());
+}
+
+fn stat_add(device: &str, f: impl FnOnce(&mut Map<String, Value>)) {
+    if device == SELFTEST { return; }
+    let a = app();
+    let mut all = lock(&a.stats);
+    let e = all.entry(device.to_string()).or_insert_with(|| json!({ "lastSeen": null, "connects": 0, "up": 0, "down": 0 }));
+    if let Some(m) = e.as_object_mut() { f(m); }
+    a.stats_dirty.store(true, Ordering::SeqCst);
+}
+
+fn bump(m: &mut Map<String, Value>, k: &str, by: u64) {
+    let n = m.get(k).and_then(Value::as_u64).unwrap_or(0);
+    m.insert(k.into(), Value::from(n.saturating_add(by)));
 }
 
 // ------------------------------------------------------------------- http ----
@@ -730,9 +854,10 @@ struct Resp {
     ctype: &'static str,
     body: Vec<u8>,
     etag: Option<String>,
+    extra: Vec<(&'static str, String)>,
 }
 fn json_resp(code: u16, v: Value) -> Resp {
-    Resp { code, ctype: JSON_TYPE, body: v.to_string().into_bytes(), etag: None }
+    Resp { code, ctype: JSON_TYPE, body: v.to_string().into_bytes(), etag: None, extra: Vec::new() }
 }
 fn error(code: u16, msg: &str) -> Resp {
     json_resp(code, json!({ "error": msg }))
@@ -755,6 +880,7 @@ fn write_resp(s: &mut TcpStream, r: &Resp, head: bool) {
     }
     h.push_str(&format!("content-type: {}\r\n", r.ctype));
     if let Some(e) = &r.etag { h.push_str(&format!("etag: {e}\r\n")); }
+    for (k, v) in &r.extra { h.push_str(&format!("{k}: {v}\r\n")); }
     if r.code != 304 { h.push_str(&format!("content-length: {}\r\n", r.body.len())); }
     h.push_str(&format!("date: {}\r\nconnection: close\r\n\r\n", util::http_date()));
     let mut out = h.into_bytes();
@@ -965,20 +1091,72 @@ fn health() -> Value {
     let tested = truthy(w);
     let warp = tested && truthy(w.and_then(|w| w.get("ok"))) && w.and_then(|w| w.get("warp")).and_then(Value::as_str) == Some("on");
     let remote = res.get("remote");
+    let ok = sb && tor && tp >= 100 && (if tested { warp } else { true });
+    // Which exits failed their last test (names only: the errors can quote addresses).
+    let failing: Vec<&str> = ["warp", "tor", "direct", "remote"].into_iter()
+        .filter(|e| res.get(*e).map(|r| !truthy(r.get("ok"))).unwrap_or(false)).collect();
     json!({
-        "ok": sb && tor && tp >= 100 && (if tested { warp } else { true }),
+        "ok": ok,
+        "reason": health_reason(sb, tor, tp, tested && !warp),
         "singbox": sb, "tor": tor, "torBootstrap": tp,
         "warp": if tested { Value::Bool(warp) } else { Value::Null },
         "remote": if truthy(remote) { Value::Bool(truthy(remote.and_then(|r| r.get("ok")))) } else { Value::Null },
+        "failing": failing,
     })
 }
 
-fn profile_list(state: &Map<String, Value>, with_links: bool) -> Vec<Value> {
-    PROFILES.iter().map(|p| {
-        let mut o = json!({ "name": p.name, "label": p.label, "note": p.note });
-        if with_links { o["link"] = Value::from(config::vless_link(state, p)); }
-        o
+/// One line saying why /healthz is not ok, for the alert that reads it (null while ok).
+fn health_reason(singbox: bool, tor: bool, tor_progress: u32, warp_failed: bool) -> Value {
+    let r = if !singbox { "sing-box is not running".to_string() }
+        else if !tor { "Tor is not running".to_string() }
+        else if tor_progress < 100 { format!("Tor is still starting ({tor_progress}%)") }
+        else if warp_failed { "the WARP exit failed its last test (and two retries)".to_string() }
+        else { return Value::Null };
+    Value::from(r)
+}
+
+fn profile_list() -> Vec<Value> {
+    PROFILES.iter().map(|p| json!({ "name": p.name, "label": p.label, "note": p.note })).collect()
+}
+
+/// The devices without anything secret: name, profile and use. Open tunnels count live.
+fn device_list(state: &Map<String, Value>) -> Vec<Value> {
+    let a = app();
+    let stats = lock(&a.stats).clone();
+    let mut open: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    for t in lock(&a.live).values() {
+        if !t.proven.load(Ordering::Relaxed) { continue; }
+        if let Some(d) = t.device.get() {
+            let e = open.entry(d.clone()).or_insert((0, 0, 0));
+            e.0 += 1;
+            e.1 += t.up.load(Ordering::Relaxed);
+            e.2 += t.down.load(Ordering::Relaxed);
+        }
+    }
+    let now = now_ms();
+    devices::list(state).iter().map(|d| {
+        let id = d.get("id").and_then(Value::as_str).unwrap_or("");
+        let st = stats.get(id);
+        let n = |k: &str| st.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(0);
+        let (o, up, down) = open.get(id).copied().unwrap_or((0, 0, 0));
+        let profile = d.get("profile").and_then(Value::as_str).unwrap_or("");
+        json!({
+            "id": id, "name": d.get("name"), "profile": profile, "label": devices::label_of(profile), "created": d.get("created"),
+            "lastSeen": if o > 0 { Value::from(now) } else { st.and_then(|s| s.get("lastSeen")).cloned().unwrap_or(Value::Null) },
+            "connects": n("connects"), "up": n("up") + up, "down": n("down") + down, "open": o,
+        })
     }).collect()
+}
+
+fn settings(state: &Map<String, Value>) -> Value {
+    let t = tor::from_state(state);
+    json!({
+        "pathRotation": state.get("pathRotation"),
+        "pathMovedAt": state.get("pathRotatedAt"),
+        "oldPathUntil": if devices::prev_expired(state, now_ms()) { Value::Null } else { state.get("prevWsPathUntil").cloned().unwrap_or(Value::Null) },
+        "torCountries": t.countries,
+        "bridges": t.bridges.len(),
+    })
 }
 
 // The status. It never carries the connection links: those come from /api/links, which only a
@@ -1018,8 +1196,11 @@ fn snapshot() -> Value {
         "testing": testing,
         "results": results,
         "traffic": traffic(),
-        "profiles": profile_list(&state, false),
-        "linksId": config::links_id(&state),
+        "profiles": profile_list(),
+        "devices": device_list(&state),
+        "maxDevices": devices::MAX_DEVICES,
+        "settings": settings(&state),
+        "linksId": devices::links_id(&state),
         "local": { "http": format!("127.0.0.1:{}", a.ports.local), "socks": format!("127.0.0.1:{}", a.ports.local),
             "warp": format!("127.0.0.1:{}", a.ports.warp), "tor": format!("127.0.0.1:{}", a.ports.tor) },
         "torOverWarp": state.get("torOverWarp").cloned().unwrap_or(Value::Null),
@@ -1027,9 +1208,24 @@ fn snapshot() -> Value {
     })
 }
 
+// The secrets the page shows: each device's link and subscription address, and the bridge lines.
 fn links() -> Value {
     let state = lock(&app().state).clone();
-    json!({ "profiles": profile_list(&state, true), "linksId": config::links_id(&state) })
+    let list: Vec<Value> = devices::list(&state).iter()
+        .map(|d| json!({ "id": d.get("id"), "link": devices::link(&state, d), "sub": devices::sub_url(d) })).collect();
+    json!({ "devices": list, "bridges": tor::from_state(&state).bridges, "linksId": devices::links_id(&state) })
+}
+
+// GET /s/<token>: a device's subscription, which its VPN app fetches by itself (the gateway lets
+// these addresses through without a sign-in; they are as secret as the link they hand out).
+fn subscription(p: &str) -> Option<Resp> {
+    let token = p.strip_prefix("/s/")?;
+    let state = lock(&app().state).clone();
+    let Some(d) = devices::by_sub(&state, token) else { return Some(error(404, "Not found")) };
+    let name = d.get("name").and_then(Value::as_str).unwrap_or("");
+    let title = base64::engine::general_purpose::STANDARD.encode(format!("Spherein \u{b7} {name}"));
+    Some(Resp { code: 200, ctype: "text/plain; charset=utf-8", body: devices::sub_body(&devices::link(&state, &d)).into_bytes(), etag: None,
+        extra: vec![("profile-update-interval", "6".into()), ("profile-title", format!("base64:{title}"))] })
 }
 
 const NEED_KEY: &str = "Sign in with your security key.";
@@ -1038,6 +1234,9 @@ const FAILED: &str = "The request failed; the details are in server.log.";
 fn route(s: &mut TcpStream, req: &Req, deadline: Instant) -> Resp {
     let Some(p) = path_of(&req.target) else { return error(400, "Bad request") };
     if p == "/healthz" { return json_resp(200, health()); }
+    if req.method == "GET" || req.method == "HEAD" {
+        if let Some(r) = subscription(&p) { return r; }
+    }
     let Some(who) = auth::signed_in(req.first("host").as_deref(), req.joined("x-sphere-auth").as_deref(), util::now_secs_f64()) else {
         return error(401, "Sign in at https://auth.spherein.space first.");
     };
@@ -1055,6 +1254,10 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
     if req.method == "GET" {
         // The status may be read by any owner session (the API gateway's `api` keys use it).
         if p == "/api/state" { return Ok(json_resp(200, snapshot())); }
+        if p == "/api/history" {
+            let since = now_ms().saturating_sub(7 * devices::DAY_MS);
+            return Ok(json_resp(200, history::read(&a.paths.history(), since)));
+        }
         if !strong { return Ok(error(403, NEED_KEY)); }
         if p == "/api/links" { return Ok(json_resp(200, links())); }
         if let Some((file, ctype)) = static_file(p) {
@@ -1064,9 +1267,9 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             let same = req.joined("if-none-match")
                 .map(|v| v.split(',').any(|t| { let t = t.trim(); t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag }))
                 .unwrap_or(false);
-            if same { return Ok(Resp { code: 304, ctype, body: Vec::new(), etag: Some(etag) }); }
+            if same { return Ok(Resp { code: 304, ctype, body: Vec::new(), etag: Some(etag), extra: Vec::new() }); }
             let body = fs::read(&path).map_err(|e| e.to_string())?;
-            return Ok(Resp { code: 200, ctype, body, etag: Some(etag) });
+            return Ok(Resp { code: 200, ctype, body, etag: Some(etag), extra: Vec::new() });
         }
     }
     if req.method != "POST" { return Ok(error(404, "Not found")); }
@@ -1113,11 +1316,77 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             Ok(json_resp(200, json!({ "ok": true })))
         }
         "/api/rotate" => {
-            rotate_links()?;
-            log!("{login} rotated the connection links");
-            Ok(json_resp(200, json!({ "ok": true })))
+            let scope = body.get("scope").and_then(Value::as_str).unwrap_or("all");
+            if scope == "path" {
+                // A new public path; the old one keeps working a day, for devices on a subscription.
+                answer(change(|s| { devices::move_path(s, now_ms(), Some(devices::DAY_MS)); Ok(()) }), || {
+                    log!("{login} moved the public tunnel path (the old one works for a day)");
+                })
+            } else if scope == "all" {
+                // After a leak: every link, subscription address and the path, and no grace.
+                answer(change(|s| { devices::replace_all(s, now_ms()); Ok(()) }), || {
+                    let n = close_tunnels(None);
+                    log!("{login} replaced every connection link ({n} tunnel(s) closed)");
+                })
+            } else { Ok(error(400, "Unknown scope")) }
+        }
+        "/api/devices" => {
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            match body.get("action").and_then(Value::as_str).unwrap_or("") {
+                "add" => {
+                    let profile = body.get("profile").and_then(Value::as_str).unwrap_or("");
+                    match change(|s| Ok(devices::add(s, name, profile)?)) {
+                        Ok(new) => { log!("{login} added device {}", device_name(&new)); Ok(json_resp(200, json!({ "ok": true, "id": new }))) }
+                        Err(e) => fail_resp(e),
+                    }
+                }
+                "rename" => {
+                    let was = device_name(&id);
+                    answer(change(|s| Ok(devices::rename(s, &id, name)?)), || log!("{login} renamed device {was} to {}", device_name(&id)))
+                }
+                "renew" => answer(change(|s| Ok(devices::renew(s, &id)?)), || {
+                    let n = close_tunnels(Some(&id));
+                    log!("{login} gave device {} a new link ({n} tunnel(s) closed)", device_name(&id));
+                }),
+                "remove" => {
+                    let was = device_name(&id);
+                    answer(change(|s| Ok(devices::remove(s, &id)?)), || {
+                        let n = close_tunnels(Some(&id));
+                        log!("{login} removed device {was} ({n} tunnel(s) closed)");
+                    })
+                }
+                _ => Ok(error(400, "Unknown action")),
+            }
+        }
+        "/api/settings" => {
+            let Some(r) = body.get("pathRotation").and_then(Value::as_str).filter(|r| matches!(*r, "off" | "daily" | "weekly")) else {
+                return Ok(error(400, "Unknown setting"));
+            };
+            let r = r.to_string();
+            // Counted from now, so turning it on never moves the path at once.
+            answer(change(|s| { s.insert("pathRotation".into(), Value::from(r.as_str())); s.insert("pathRotatedAt".into(), Value::from(now_ms())); Ok(()) }),
+                || log!("{login} set the tunnel path to move: {r}"))
+        }
+        "/api/tor" => {
+            let strings = |k: &str| body.get(k).and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+            let t = match tor::validate(&strings("countries"), &strings("bridges")) { Ok(t) => t, Err(e) => return Ok(error(400, e)) };
+            let (c, b) = (t.countries.join(","), t.bridges.len());
+            answer(set_tor(t), || log!("{login} set Tor exit countries [{c}] and {b} bridge(s)"))
         }
         _ => Ok(error(404, "Not found")),
+    }
+}
+
+fn fail_resp(e: Fail) -> Result<Resp, String> {
+    match e { Fail::Bad(m) => Ok(error(400, m)), Fail::Internal(m) => Err(m) }
+}
+
+fn answer(r: Result<(), Fail>, done: impl FnOnce()) -> Result<Resp, String> {
+    match r {
+        Ok(()) => { done(); Ok(json_resp(200, json!({ "ok": true }))) }
+        Err(e) => fail_resp(e),
     }
 }
 
@@ -1163,11 +1432,50 @@ fn raw_status(s: &mut TcpStream, line: &str) {
 
 fn now_ms() -> u64 { util::unix_ms(SystemTime::now()) }
 
+// The request target sing-box gets: the internal path in place of the public one, query kept.
+fn internal_target(target: &[u8], internal: &str) -> Vec<u8> {
+    let q = target.iter().position(|&b| b == b'?').map(|i| &target[i..]).unwrap_or(&[]);
+    let mut t = internal.as_bytes().to_vec();
+    t.extend_from_slice(q);
+    t
+}
+
+// sing-box echoes the early-data header in its 101 answer. The device must see the value it sent,
+// not the one with the internal UUID (some clients check the echo).
+fn restore_protocol(head: &[u8], sent: &str, original: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(head) else { return head.to_vec() };
+    let mut out = Vec::with_capacity(head.len());
+    for (i, line) in text.split("\r\n").enumerate() {
+        if i > 0 { out.extend_from_slice(b"\r\n"); }
+        match line.split_once(':') {
+            Some((k, v)) if k.trim().eq_ignore_ascii_case("sec-websocket-protocol") && v.trim() == sent => {
+                out.extend_from_slice(format!("{k}: {original}").as_bytes());
+            }
+            _ => out.extend_from_slice(line.as_bytes()),
+        }
+    }
+    out
+}
+
 fn tunnel(mut client: TcpStream, req: Req) {
     let a = app();
     let Some(p) = path_of(&req.target) else { return raw_status(&mut client, "400 Bad Request") };
-    let ws_path = lock(&a.state).get("wsPath").and_then(Value::as_str).unwrap_or("").to_string();
-    if ws_path.is_empty() || !auth::same_secret(&p, &ws_path) { return raw_status(&mut client, "404 Not Found"); }
+    let st = lock(&a.state).clone();
+    if !devices::path_ok(&st, &p, now_ms()) { return raw_status(&mut client, "404 Not Found"); }
+    let internal_path = devices::internal_path(&st).as_str().unwrap_or("").to_string();
+    if internal_path.is_empty() { return raw_status(&mut client, "404 Not Found"); }
+    // Whose tunnel is it? With early data the VLESS request is in the upgrade's headers;
+    // otherwise it comes in the first websocket frame (checked by the device -> sing-box pump).
+    let selftest = *lock(&a.selftest);
+    let device: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
+    let early = req.first("sec-websocket-protocol").filter(|v| !v.trim().is_empty());
+    let mut swapped: Option<(String, String)> = None;   // (sent to sing-box, sent by the device)
+    if let Some(orig) = &early {
+        match devices::rewrite_early(orig, &|u| devices::admit(&st, selftest, u)) {
+            Ok((new, who)) => { let _ = device.set(who.device); swapped = Some((new, orig.trim().to_string())); }
+            Err(()) => return raw_status(&mut client, "404 Not Found"),
+        }
+    }
     let forwarded = req.joined("x-forwarded-for").unwrap_or_default();
     let mut ip = forwarded.split(',').next().unwrap_or("").trim().to_string();
     if ip.is_empty() { ip = client.peer_addr().map(|x| x.ip().to_string()).unwrap_or_else(|_| "?".into()); }
@@ -1196,6 +1504,11 @@ fn tunnel(mut client: TcpStream, req: Req) {
     let deadline = Instant::now() + Duration::from_millis(PROVE_MS);
     let last = Arc::new(AtomicU64::new(now_ms()));
     let idle = |l: &AtomicU64| now_ms().saturating_sub(l.load(Ordering::Relaxed)) >= IDLE.as_millis() as u64;
+    let up_bytes = Arc::new(AtomicU64::new(0));
+    let down_bytes = Arc::new(AtomicU64::new(0));
+    let proven_flag = Arc::new(AtomicBool::new(false));
+    let key = a.next_tunnel.fetch_add(1, Ordering::Relaxed);
+    let mut registered = false;
 
     'pipe: {
         let Ok(mut up) = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], a.ports.vless))) else { break 'pipe };
@@ -1203,19 +1516,30 @@ fn tunnel(mut client: TcpStream, req: Req) {
         let _ = client.set_nodelay(true);
         let _ = client.set_write_timeout(Some(STALL));
         let _ = up.set_write_timeout(Some(STALL));
+        // Registered before anything reaches sing-box, so a revoke from here on closes it; a
+        // device revoked just before is caught by the check after.
+        let (Ok(c2), Ok(u2)) = (client.try_clone(), up.try_clone()) else { break 'pipe };
+        lock(&a.live).insert(key, Live { device: device.clone(), up: up_bytes.clone(), down: down_bytes.clone(), proven: proven_flag.clone(), client: c2, upstream: u2 });
+        registered = true;
+        if let Some(d) = device.get() { if !device_exists(d) { break 'pipe; } }
         let mut head = Vec::with_capacity(1024);
         head.extend_from_slice(req.method.as_bytes());
         head.push(b' ');
-        head.extend_from_slice(&req.target);
+        head.extend_from_slice(&internal_target(&req.target, &internal_path));
         head.extend_from_slice(b" HTTP/1.1\r\n");
+        let mut replaced = false;
         for (k, v) in &req.headers {
             head.extend_from_slice(k);
             head.extend_from_slice(b": ");
-            head.extend_from_slice(v);
+            match &swapped {
+                Some((new, _)) if !replaced && k.eq_ignore_ascii_case(b"sec-websocket-protocol") => { head.extend_from_slice(new.as_bytes()); replaced = true; }
+                _ => head.extend_from_slice(v),
+            }
             head.extend_from_slice(b"\r\n");
         }
         head.extend_from_slice(b"\r\n");
-        head.extend_from_slice(&req.rest);
+        // Without early data, bytes already read past the headers belong to the first frame.
+        let first: Vec<u8> = if swapped.is_some() { head.extend_from_slice(&req.rest); Vec::new() } else { req.rest.clone() };
         if up.write_all(&head).is_err() { break 'pipe; }
         drop(head);
         let (Ok(mut client_r), Ok(mut up_w)) = (client.try_clone(), up.try_clone()) else { break 'pipe };
@@ -1223,18 +1547,47 @@ fn tunnel(mut client: TcpStream, req: Req) {
         // device -> sing-box
         let _ = client_r.set_read_timeout(Some(TICK));
         let last_f = last.clone();
+        let up_count = up_bytes.clone();
+        let device_f = device.clone();
+        let frame_mode = swapped.is_none();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let fed = spawn_thread("tunnel-up", 64 * 1024, move || {
             let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                match client_r.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        last_f.store(now_ms(), Ordering::Relaxed);
-                        if up_w.write_all(&buf[..n]).is_err() { break }
+            let mut ok = true;
+            if frame_mode {
+                // Hold the device's bytes until its first frame shows a known UUID.
+                let mut pending = first;
+                ok = loop {
+                    match devices::rewrite_first_frame(&mut pending, &|u| devices::admit(&st, selftest, u)) {
+                        devices::Frame::Done(who) => {
+                            let known = device_exists(&who.device);
+                            let _ = device_f.set(who.device);
+                            break known && up_w.write_all(&pending).is_ok();
+                        }
+                        devices::Frame::Bad => break false,
+                        devices::Frame::NeedMore if pending.len() > 16_384 => break false,
+                        devices::Frame::NeedMore => {}
                     }
-                    Err(e) if timed_out(&e) => if idle(&last_f) { break },
-                    Err(_) => break,
+                    match client_r.read(&mut buf) {
+                        Ok(0) => break false,
+                        Ok(n) => { last_f.store(now_ms(), Ordering::Relaxed); up_count.fetch_add(n as u64, Ordering::Relaxed); pending.extend_from_slice(&buf[..n]); }
+                        Err(e) if timed_out(&e) => if idle(&last_f) { break false },
+                        Err(_) => break false,
+                    }
+                };
+            }
+            if ok {
+                loop {
+                    match client_r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            last_f.store(now_ms(), Ordering::Relaxed);
+                            up_count.fetch_add(n as u64, Ordering::Relaxed);
+                            if up_w.write_all(&buf[..n]).is_err() { break }
+                        }
+                        Err(e) if timed_out(&e) => if idle(&last_f) { break },
+                        Err(_) => break,
+                    }
                 }
             }
             let _ = up_w.shutdown(Shutdown::Both);
@@ -1243,9 +1596,11 @@ fn tunnel(mut client: TcpStream, req: Req) {
         });
         if !fed { break 'pipe; }
         // sing-box -> device. Watch what sing-box sends: the 101 answer's headers, then
-        // (proof) anything after them.
+        // (proof) anything after them. The headers are held until whole, to put back the
+        // early-data value the device sent.
         let mut buf = vec![0u8; 16 * 1024];
         let mut seen: Option<Vec<u8>> = Some(Vec::new());
+        let mut head: Option<Vec<u8>> = Some(Vec::new());
         loop {
             let wait = if proven { TICK } else {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -1260,7 +1615,24 @@ fn tunnel(mut client: TcpStream, req: Req) {
                 Err(_) => break,
             };
             last.store(now_ms(), Ordering::Relaxed);
-            if client.write_all(&buf[..n]).is_err() { break; }
+            down_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            let wrote = match head.as_mut() {
+                None => client.write_all(&buf[..n]),
+                Some(h) => {
+                    h.extend_from_slice(&buf[..n]);
+                    match find(h, b"\r\n\r\n") {
+                        Some(end) => {
+                            let mut out = match &swapped { Some((sent, orig)) => restore_protocol(&h[..end], sent, orig), None => h[..end].to_vec() };
+                            out.extend_from_slice(&h[end..]);
+                            head = None;
+                            client.write_all(&out)
+                        }
+                        None if h.len() > 16_384 => { let r = client.write_all(h); head = None; r }
+                        None => Ok(()),
+                    }
+                }
+            };
+            if wrote.is_err() { break; }
             if let Some(sn) = seen.as_mut() {
                 sn.extend_from_slice(&buf[..n]);
                 match proof(sn) {
@@ -1273,6 +1645,11 @@ fn tunnel(mut client: TcpStream, req: Req) {
                         unpend(&mut t);
                         t.open += 1;
                         proven = true;
+                        drop(t);
+                        proven_flag.store(true, Ordering::Relaxed);
+                        if let Some(d) = device.get() {
+                            stat_add(d, |m| { bump(m, "connects", 1); m.insert("lastSeen".into(), Value::from(now_ms())); });
+                        }
                     }
                 }
             }
@@ -1282,6 +1659,13 @@ fn tunnel(mut client: TcpStream, req: Req) {
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     }
     let _ = client.shutdown(Shutdown::Both);
+    if registered { lock(&a.live).remove(&key); }
+    if proven {
+        if let Some(d) = device.get() {
+            let (u, dn) = (up_bytes.load(Ordering::Relaxed), down_bytes.load(Ordering::Relaxed));
+            stat_add(d, |m| { bump(m, "up", u); bump(m, "down", dn); m.insert("lastSeen".into(), Value::from(now_ms())); });
+        }
+    }
     let mut t = lock(&a.tunnels);
     if proven { t.open = t.open.saturating_sub(1); } else { unpend(&mut t); }
 }
@@ -1433,6 +1817,10 @@ fn main() {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
+    let stats = match fs::read_to_string(paths.device_stats()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
 
     let job = make_job();
     if job.is_none() { log!("could not make a kill-on-close job: {}; children.pids still covers leftovers", std::io::Error::last_os_error()); }
@@ -1447,11 +1835,14 @@ fn main() {
         ports, paths, state: Mutex::new(state), results: Mutex::new(results),
         procs: [Proc::new("sing-box"), Proc::new("tor")],
         tor_progress: AtomicU32::new(0), testing: AtomicBool::new(false), tunnels: Mutex::new(Tunnels::default()), mutate: Mutex::new(()),
+        live: Mutex::new(HashMap::new()), next_tunnel: AtomicU64::new(1), selftest: Mutex::new(None),
+        stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false),
         started: Instant::now(), pinned, tor_helpers, job,
     });
     let started = spawn_thread("supervise-sing-box", 256 * 1024, move || supervise(0, sb_exe, sb_args, sb_log))
         && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
-        && spawn_thread("scheduler", 256 * 1024, scheduler);
+        && spawn_thread("scheduler", 256 * 1024, scheduler)
+        && spawn_thread("housekeeping", 128 * 1024, housekeeping);
     if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
     log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });
 
@@ -1492,6 +1883,24 @@ mod tests {
         assert_eq!(path_of(b"/a/%2e%2e/b").as_deref(), Some("/b"));
         assert_eq!(path_of(b"http://x/t/abc").as_deref(), Some("/t/abc"));
         assert_eq!(path_of(b"\\healthz").as_deref(), Some("/healthz"));
+    }
+
+    #[test]
+    fn sing_box_gets_the_internal_path_and_the_device_its_own_echo() {
+        assert_eq!(internal_target(b"/t/public?ed=2048", "/t/internal"), b"/t/internal?ed=2048".to_vec());
+        assert_eq!(internal_target(b"/t/public", "/t/internal"), b"/t/internal".to_vec());
+        let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: NEW\r\nX: NEW";
+        let out = restore_protocol(head, "NEW", "ORIG");
+        assert_eq!(out, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: ORIG\r\nX: NEW".to_vec());
+        assert_eq!(restore_protocol(b"HTTP/1.1 101 x\r\nsec-websocket-protocol: other", "NEW", "ORIG"), b"HTTP/1.1 101 x\r\nsec-websocket-protocol: other".to_vec());
+    }
+
+    #[test]
+    fn health_says_why_it_is_not_ok() {
+        assert_eq!(health_reason(true, true, 100, false), Value::Null);
+        assert_eq!(health_reason(false, true, 100, true), "sing-box is not running");
+        assert_eq!(health_reason(true, true, 40, false), "Tor is still starting (40%)");
+        assert!(health_reason(true, true, 100, true).as_str().unwrap().contains("WARP"));
     }
 
     #[test]
