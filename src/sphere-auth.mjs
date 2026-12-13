@@ -20,6 +20,11 @@
 // The public key is %LOCALAPPDATA%\sphere-auth\signing.pub (SPHERE_AUTH_PUBLIC_KEY_FILE
 // overrides); the gateway writes a new one on every start, so it is read again whenever the
 // file's modification time changes. No key file: always null.
+//
+// The file may hold several PEM public keys (at most 8), one after the other: an assertion signed
+// by any of them is accepted. That is how the gateway's signing key is replaced without a moment
+// where sites refuse sign-ins: the new key is listed beside the old one first, the gateway then
+// signs with the new one, and the old one is taken out last (scripts/rotate-key.mjs).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,15 +33,30 @@ export const HEADER = 'x-sphere-auth';
 
 const keyFile = () => process.env.SPHERE_AUTH_PUBLIC_KEY_FILE || path.join(process.env.LOCALAPPDATA || '', 'sphere-auth', 'signing.pub');
 
+const MAX_KEYS = 8;
+const PEM = /-----BEGIN PUBLIC KEY-----[\s\S]*?-----END PUBLIC KEY-----/g;
+// The Ed25519 keys in a PEM text, in order (anything else in it is skipped).
+export function keysFromPem(text) {
+  const out = [];
+  for (const block of String(text || '').match(PEM) || []) {
+    try {
+      const k = crypto.createPublicKey(block);
+      if (k.asymmetricKeyType === 'ed25519') out.push(k);
+    } catch { /* not a key: skipped */ }
+    if (out.length >= MAX_KEYS) break;
+  }
+  return out;
+}
+
 const cache = new Map();
-function publicKey() {
+function publicKeys() {
   const f = keyFile();
   let m;
-  try { m = fs.statSync(f).mtimeMs; } catch { return null; }
+  try { m = fs.statSync(f).mtimeMs; } catch { return []; }
   const c = cache.get(f);
   if (c && c.m === m) return c.k;
-  let k = null;
-  try { k = crypto.createPublicKey(fs.readFileSync(f, 'utf8')); } catch { k = null; }
+  let k = [];
+  try { k = keysFromPem(fs.readFileSync(f, 'utf8')); } catch { k = []; }
   cache.set(f, { m, k });
   return k;
 }
@@ -54,10 +74,14 @@ export function identity(token, _host, { guests = false, now = Date.now() / 1000
   if (parts.length !== 3) return null;
   const [v, body, sig] = parts;
   if (v !== 'v2' || !body || !sig) return null;
-  const k = publicKey();
-  if (!k) return null;
+  const keys = publicKeys();
+  if (!keys.length) return null;
+  const signed = Buffer.from('v2.' + body), signature = Buffer.from(sig, 'base64url');
   let ok = false;
-  try { ok = crypto.verify(null, Buffer.from('v2.' + body), k, Buffer.from(sig, 'base64url')); } catch { return null; }
+  for (const k of keys) {
+    try { ok = crypto.verify(null, signed, k, signature); } catch { ok = false; }
+    if (ok) break;
+  }
   if (!ok) return null;
   let p; try { p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
   const allowed = [].concat(expectHost ?? []).map(norm);
