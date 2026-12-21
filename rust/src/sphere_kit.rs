@@ -5,7 +5,10 @@
 //!
 //!   write_atomic(path, bytes)      unique temp file + fsync + rename, retried while Windows holds the target
 //!   write_json(path, value)        compact JSON through write_atomic (write_json_pretty for files people edit)
-//!   read_json(path)                Option<T>: None when missing or unreadable
+//!   read_json(path)                Option<T>: None when missing or unreadable (a corrupt file is copied aside first)
+//!   read_json_state(path)          JsonState: Ok(v), Missing, Corrupt(copy) or Unreadable(error); a corrupt file
+//!                                  is left in place and copied once to <file>.bad-<mtime ms> before the app
+//!                                  writes a fresh one over it
 //!   health(ok, extra)              the /healthz body: {"ok": .., ...extra}
 //!   error_body(code, message)      {"error": {"code", "message"}}
 //!   now_ms()                       storage timestamps are integer ms
@@ -16,7 +19,7 @@
 #![allow(dead_code)]
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -38,7 +41,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             // A reader (antivirus, backup, another process) can hold the target for a moment on Windows.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && i < 20 => {
+            Err(e) if rename_busy(&e) && i < 20 => {
                 i += 1;
                 std::thread::sleep(Duration::from_millis(25 * i));
             }
@@ -48,6 +51,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
             }
         }
     }
+}
+
+/// A rename that may work in a moment: Windows answers ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32)
+/// while another process (antivirus, backup, a reader) holds the target.
+pub fn rename_busy(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5) | Some(32))
 }
 
 pub fn write_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -61,8 +70,45 @@ pub fn write_json_pretty<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -
     write_atomic(path, &data)
 }
 
+pub enum JsonState<T> {
+    Ok(T),
+    Missing,
+    /// Not valid JSON. The copy kept beside it (None if it could not be made).
+    Corrupt(Option<PathBuf>),
+    Unreadable(std::io::Error),
+}
+
+pub fn read_json_state<T: serde::de::DeserializeOwned>(path: &Path) -> JsonState<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return JsonState::Missing,
+        Err(e) => return JsonState::Unreadable(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => JsonState::Ok(v),
+        Err(_) => JsonState::Corrupt(keep_bad_copy(path, &bytes)),
+    }
+}
+
+/// Copies a corrupt file to <file>.bad-<mtime ms>, once per version (the same mtime is not copied again).
+fn keep_bad_copy(path: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+    let ms = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".bad-{ms}"));
+    let copy = path.with_file_name(name);
+    if !copy.exists() {
+        std::fs::write(&copy, bytes).ok()?;
+        eprintln!("sphere-kit: {} is not valid JSON; kept a copy as {}", path.display(), copy.display());
+    }
+    Some(copy)
+}
+
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    match read_json_state(path) {
+        JsonState::Ok(v) => Some(v),
+        _ => None,
+    }
 }
 
 pub fn health(ok: bool, extra: serde_json::Value) -> serde_json::Value {
@@ -124,6 +170,37 @@ mod kit_tests {
         assert_eq!(v["a"], 2);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp files left");
         assert_eq!(health(true, serde_json::json!({"n": 3}))["n"], 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sharing_violation_is_retried() {
+        // Windows: ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32) mean someone holds the file for a moment.
+        assert!(rename_busy(&std::io::Error::from_raw_os_error(5)));
+        assert!(rename_busy(&std::io::Error::from_raw_os_error(32)));
+        assert!(rename_busy(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert!(!rename_busy(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!rename_busy(&std::io::Error::from_raw_os_error(112))); // disk full: no point waiting
+    }
+
+    #[test]
+    fn corrupt_json_is_told_apart_and_copied() {
+        let dir = std::env::temp_dir().join(format!("sphere-kit-bad-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.json");
+        assert!(matches!(read_json_state::<serde_json::Value>(&file), JsonState::Missing));
+        std::fs::write(&file, "{\"a\":1").unwrap();
+        assert!(read_json::<serde_json::Value>(&file).is_none());
+        let copy = match read_json_state::<serde_json::Value>(&file) {
+            JsonState::Corrupt(Some(copy)) => copy,
+            _ => panic!("corrupt with a copy"),
+        };
+        assert!(copy.to_string_lossy().contains("s.json.bad-"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"a\":1", "original left in place");
+        let bad = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count();
+        assert_eq!(bad, 1, "one copy per corrupt version");
+        write_json(&file, &serde_json::json!({"a": 2})).unwrap();
+        assert!(matches!(read_json_state::<serde_json::Value>(&file), JsonState::Ok(v) if v["a"] == 2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
