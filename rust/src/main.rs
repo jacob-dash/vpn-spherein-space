@@ -1,6 +1,6 @@
 // vpn.spherein.space: runs sing-box + Tor, serves the control page, and hands the
 // secret websocket path to sing-box so phones and PCs can tunnel in through
-// Cloudflare. A port of src/server.js (same routes, same checks, same files on disk).
+// Cloudflare. Ported from the original Node panel (removed 2026-12-22; git history has it).
 //
 //   browser/app -> Cloudflare -> cloudflared -> sphere-auth (8700) -> here (8850)
 //                                                  |                   |- <wsPath> websocket -> sing-box VLESS (8851)

@@ -2,7 +2,7 @@
 name = "sphere-vpn"
 version = "1.0.0"
 edition = "2021"
-description = "vpn.spherein.space panel: supervises sing-box and Tor, serves the control page and pipes the secret websocket path to sing-box. A port of src/server.js."
+description = "vpn.spherein.space panel: supervises sing-box and Tor, serves the control page and pipes the secret websocket path to sing-box."
 license = "MIT"
 repository = "https://github.com/jacob-dash/vpn-spherein-space"
 

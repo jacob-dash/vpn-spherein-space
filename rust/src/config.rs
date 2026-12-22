@@ -1,5 +1,5 @@
-// Settings, secrets and the two generated configs (sing-box.json, torrc). A port of
-// src/config.js: with the same state.json it writes the same bytes.
+// Settings, secrets and the two generated configs (sing-box.json, torrc). Ported from the
+// original Node panel's config.js (removed 2026-12-22; git history has it).
 //
 // Everything secret lives in %LOCALAPPDATA%\sphere-vpn\state.json, never in the repo:
 // the WARP WireGuard key, the per-profile VLESS UUIDs, the secret websocket path and
@@ -388,7 +388,6 @@ pub fn exit_plan(new: &str, old_exit: &str, old_udp: &str) -> Vec<(&'static str,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("sphere-vpn-{name}-{}", std::process::id()));
@@ -438,46 +437,6 @@ mod tests {
         assert_eq!(exit_plan("direct", "warp", "warp"), vec![("exit", "direct".into(), "warp".into())]);
         assert!(exit_plan("warp", "warp", "warp").is_empty());
         assert!(privacy_rank("tor") > privacy_rank("warp") && privacy_rank("warp") > privacy_rank("direct"));
-    }
-
-    // The Node fallback (src/) must keep up with what both panels share: for a state.json the Rust
-    // panel wrote (devices, internal path, settings), Node writes the same sing-box.json, torrc and
-    // links, and its load + save keeps every field it does not know. Runs scripts/parity.mjs in a
-    // throwaway folder; skipped (with a note) where node is not installed.
-    #[test]
-    fn node_fallback_matches() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-        if Command::new("node").arg("--version").output().is_err() {
-            eprintln!("node_fallback_matches: node not found, skipped");
-            return;
-        }
-        let local = dir("parity").join("sphere-vpn-parity");
-        let data = local.join("sphere-vpn");
-        fs::create_dir_all(&data).unwrap();
-        let paths = Paths { data: data.to_string_lossy().into_owned(), bin: join(&data.to_string_lossy(), "bin"), root: String::new() };
-        fs::write(paths.state(), r#"{"wsPath":"/t/parity-path-aaaaaaaaaaaa","apiSecret":"sec","exit":"tor",
-            "users":{"auto":"11111111-1111-4111-8111-111111111111","warp":"22222222-2222-4222-8222-222222222222","tor":"33333333-3333-4333-8333-333333333333"},
-            "warp":{"id":"x","private_key":"k","peer_public_key":"p","endpoint":"engage.cloudflareclient.com:2408","v4":"172.16.0.2","v6":"fd01::2","reserved":[1,2,3]}}"#).unwrap();
-        // What the Rust panel writes at start, including the new fields.
-        let s = load_state(&paths).unwrap();
-        save_state(&paths, &s).unwrap();
-        let rust_cfg = pretty(&sing_box_config(&s, &LIVE_PORTS, &paths));
-        let rust_torrc = torrc(&s, &LIVE_PORTS, &paths);
-        let rust_link = link(&s, s["users"]["auto"].as_str().unwrap(), PROFILES[0].label);
-
-        let out = Command::new("node").arg(root.join("scripts").join("parity.mjs"))
-            .env("LOCALAPPDATA", local.to_string_lossy().as_ref()).output().unwrap();
-        assert!(out.status.success(), "parity.mjs failed: {}", String::from_utf8_lossy(&out.stderr));
-        let node: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(node["singBox"].as_str().unwrap(), rust_cfg, "sing-box.json differs");
-        assert_eq!(node["torrc"].as_str().unwrap(), rust_torrc, "torrc differs");
-        assert_eq!(node["link"].as_str().unwrap(), rust_link, "link differs");
-        // Node's load + save kept what it does not know.
-        let after = read_state(&paths.state()).unwrap().unwrap();
-        for k in ["devices", "internalPath", "pathRotation", "pathRotatedAt"] {
-            assert_eq!(after.get(k), s.get(k), "Node dropped or changed {k}");
-        }
-        let _ = fs::remove_dir_all(local.parent().unwrap());
     }
 
     #[test]

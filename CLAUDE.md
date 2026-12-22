@@ -2,8 +2,8 @@
 
 vpn.spherein.space: Cloudflare WARP and Tor exits (plus Direct) behind the sphere-auth gateway, reachable from
 anywhere through the Cloudflare tunnel. The panel is Rust (`rust/`, built to `dist/`), run on Windows by a scheduled
-task; it starts sing-box and Tor in a kill-on-close job and tests every exit. The Node panel in `src/` is the
-fallback. README.md covers exits, ports, data folder and the test copy. Facts about this machine (task, ports,
+task; it starts sing-box and Tor in a kill-on-close job and tests every exit. The original Node panel was removed on
+2026-12-22 (git history has it); rollback is an older `dist/sphere-vpn.before-<change>.exe`. README.md covers exits, ports, data folder and the test copy. Facts about this machine (task, ports,
 paths) are in the owner's private notes (SPHERE.md).
 
 ## Build and test safely
@@ -18,10 +18,6 @@ paths) are in the owner's private notes (SPHERE.md).
   the restart script named in SPHERE.md. Only the owner deploys.
 
 ## Never
-- An edit to the Node fallback in `src/` must also go into `rust/src/` (and the reverse when the fallback should
-  keep up), or a fallback start brings old behaviour back. Devices, subscriptions, path moves, Tor settings and the
-  history are Rust-only by decision; `node_fallback_matches` (cargo test) checks that both still write the same
-  sing-box.json and torrc and that Node keeps the new state.json fields.
 - Never hand out or log the internal UUIDs (`users`) or `internalPath`: devices get their own UUIDs, and the panel
   swaps them for the internal ones in each tunnel.
 - Every restart of the panel restarts sing-box and Tor and drops connected devices for a few seconds: never restart
