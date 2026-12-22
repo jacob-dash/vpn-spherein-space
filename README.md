@@ -10,7 +10,6 @@
 
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/server-Rust-b7410e">
-  <img alt="Node.js fallback" src="https://img.shields.io/badge/fallback-Node.js%2020%2B-417e38">
   <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-0078d4">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
 </p>
@@ -153,7 +152,6 @@ A tunnel counts as proven once sing-box has answered `101 Switching Protocols` a
 
 - **Windows.** The server uses Windows job objects, hidden child processes and the system `curl.exe` for the exit tests.
 - **Rust** (stable, edition 2021) to build the main server. Its only dependencies are `ring`, `base64`, `serde` and `serde_json`.
-- **Node.js 20 or later**, only for the fallback panel in `src/`.
 - **sing-box** and **Tor Expert Bundle** binaries in the `bin` folder (see [Binary integrity](#binary-integrity)). The versions in use are sing-box 1.14.8 (SHA-256 checked against the GitHub release) and Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key).
 - A **Cloudflare tunnel** and the **sphere-auth gateway** in front of it, for access from outside.
 
@@ -173,16 +171,7 @@ dist\sphere-vpn.exe
 
 The server binds `127.0.0.1:8850` first. If another copy already holds the port, it exits with code 1 and leaves that copy's sing-box and Tor alone. On the first start it registers a WARP device, writes `state.json`, `gateway-open.json`, `sing-box.json` and `torrc`, then starts sing-box and Tor.
 
-The Node fallback is the original implementation and works on the same data:
-
-```powershell
-npm start            # node src/server.js
-```
-
-> [!IMPORTANT]
-> `rust/` is a port of `src/`, and both are kept. A change to `src/` must also be made in `rust/src/`. For the same `state.json`, both write the same `sing-box.json` and `torrc`, and the Node panel keeps every field it does not know; the test `node_fallback_matches` (run by `cargo test`, through `scripts/parity.mjs` in a throwaway folder) checks this.
->
-> Devices, subscriptions, path moves, Tor settings and the history are in the Rust server only. If the Node panel ever starts, it admits only the three internal UUIDs (`users` in `state.json`) on the current public path. Those are the UUIDs of the three devices made from the original links, until they get new links; every other device, and every device after a tunnel address move, stops working until the Rust panel is back. Removed devices that still hold one of those UUIDs work again under it. Tor settings are ignored by the Node panel's `torrc`.
+The original Node panel (`src/`) was removed on 2026-12-22, after two weeks of the Rust server in production; git history keeps it. It never knew devices, subscriptions, path moves, Tor settings or the history, so it is not a rollback for the current `state.json`. Roll back to an older `dist\sphere-vpn.before-<change>.exe` instead.
 
 ### A test copy beside the live one
 
@@ -265,7 +254,7 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 
 | Part | Setup |
 | --- | --- |
-| **Service** | Scheduled task **SphereVPN**, registered by [`scripts/install-task.ps1`](scripts/install-task.ps1). It starts `dist\sphere-vpn.exe` directly from the repo folder at logon, plus a "start if not running" trigger every minute (`IgnoreNew`). `install-task.ps1 -Node` registers the Node panel instead, started hidden through [`scripts/sphere-vpn-hidden.vbs`](scripts/sphere-vpn-hidden.vbs). `-NoStart` registers without starting. |
+| **Service** | Scheduled task **SphereVPN**, registered by [`scripts/install-task.ps1`](scripts/install-task.ps1). It starts `dist\sphere-vpn.exe` directly from the repo folder at logon, plus a "start if not running" trigger every minute (`IgnoreNew`). `-NoStart` registers without starting. |
 | **Gateway** | A site entry for `vpn.spherein.space` in the gateway's `sphere.config.json`: mode `enforce`, `"requireAmr": ["hwk"]` and `"openFile"` naming `gateway-open.json` in the data folder. |
 | **Tunnel** | One ingress rule and DNS record for the host, pointing at the gateway. The gateway repo's `npm run tunnel-add -- vpn.spherein.space` adds both. It probes every other host before and after, and puts the ingress back if anything gets worse. `--dry-run` only looks, and `node scripts/tunnel-add.mjs remove vpn.spherein.space` undoes it. Credentials come from the `CLOUDFLARE_*` variables described there. |
 | **Health** | `GET /healthz` needs no sign-in locally. |
@@ -304,7 +293,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 
 ```
 .
-├── rust/                  Main server (dist\sphere-vpn.exe), a port of src/
+├── rust/                  The server (dist\sphere-vpn.exe)
 │   └── src/
 │       ├── main.rs        HTTP server, routes, tunnel, supervisor, WARP registration, tests scheduler
 │       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
@@ -317,20 +306,16 @@ After a deliberate upgrade (verify the download's signature or published checksu
 │       ├── sphere_auth.rs Vendored gateway verifier (generated, do not edit here)
 │       ├── sphere_kit.rs  Vendored atomic file writes (generated, do not edit here)
 │       └── util.rs        Logging with rotation, ids, small helpers
-├── src/                   Node fallback panel (the original implementation)
 ├── public/                Control page: index.html, app.js, style.css, icon, vendor/qrcode.js
 ├── scripts/
-│   ├── install-task.ps1   Registers the SphereVPN scheduled task (-Node, -NoStart)
-│   ├── parity.mjs         Node side of the fallback parity test
-│   ├── sphere-vpn-hidden.vbs  Hidden launcher for the Node panel
+│   ├── install-task.ps1   Registers the SphereVPN scheduled task (-NoStart)
 │   └── make-icon.py       Builds public/icon.svg and assets/icon.svg
 ├── assets/icon.svg        Project icon
 ├── bin.sha256             Pinned hashes of the binaries that run
-├── dist/                  Build output (dist\sphere-vpn.exe; not committed)
-└── package.json           npm start for the Node panel
+└── dist/                  Build output (dist\sphere-vpn.exe; not committed)
 ```
 
-`rust/src/sphere_auth.rs`, `rust/src/sphere_kit.rs`, `src/sphere-auth.mjs` and `src/sphere-kit.mjs` are generated from the gateway repo's `clients/` folder. Change them there, not here.
+`rust/src/sphere_auth.rs`, `rust/src/sphere_kit.rs` and `rust/src/sphere_build.rs` are generated from the gateway repo's `clients/` folder. Change them there, not here.
 
 ## Troubleshooting
 

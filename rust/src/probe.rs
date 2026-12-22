@@ -1,5 +1,5 @@
 // Quality checks for each exit, run through that exit's own loopback SOCKS port with
-// Windows' curl.exe (a port of src/probe.js):
+// Windows' curl.exe:
 //   identity   https://www.cloudflare.com/cdn-cgi/trace  -> exit IP, country, warp=on/off
 //   tor        https://check.torproject.org/api/ip       -> IsTor (Tor exit only)
 //   latency    median total time of three small HTTPS requests

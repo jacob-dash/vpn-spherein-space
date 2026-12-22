@@ -1,6 +1,6 @@
-// Trust the sphere-auth gateway's X-Sphere-Auth header, as src/server.js does: expectHost pinned,
-// guests refused. The assertion itself is checked by sphere_auth.rs (vendored from
-// auth-spherein-space/clients, the same rules as src/sphere-auth.mjs): v2 only, short-lived,
+// Trust the sphere-auth gateway's X-Sphere-Auth header: expectHost pinned, guests refused.
+// The assertion itself is checked by sphere_auth.rs (vendored from auth-spherein-space/clients,
+// the same rules as the gateway's other verifiers): v2 only, short-lived,
 // with an amr list. No key file: nobody is signed in.
 use serde_json::{Map, Value};
 
