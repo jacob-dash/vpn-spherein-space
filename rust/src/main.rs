@@ -1102,6 +1102,7 @@ fn health() -> Value {
         "warp": if tested { Value::Bool(warp) } else { Value::Null },
         "remote": if truthy(remote) { Value::Bool(truthy(remote.and_then(|r| r.get("ok")))) } else { Value::Null },
         "failing": failing,
+        "build": sphere_kit::build_info(),
     })
 }
 
