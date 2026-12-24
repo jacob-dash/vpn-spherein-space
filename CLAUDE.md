@@ -11,11 +11,16 @@ paths) are in the owner's private notes (SPHERE.md).
   `cargo build|clippy|test --manifest-path rust/Cargo.toml --target-dir rust/target/agent-check`.
 - A test copy beside the live one needs `SPHERE_VPN_TEST_PORTS` and its own `SPHERE_VPN_DATA` (optionally
   `SPHERE_VPN_BIN`); without them it exits 2 rather than touching the live ports or data.
+- The leak test (`rust/src/leak_test.rs`, part of `cargo test`, about 90 s) runs the pinned sing-box on the generated
+  configuration with fake exits and fails on any traffic that leaves by the wrong exit. Its `policy` table is the
+  README's promise: change the two together. Any change to `sing_box_config` or `torrc` must pass it, and a new kind of
+  traffic or profile gets a probe there first. It needs the binaries (`SPHERE_VPN_BIN`, else the live bin, read only).
 - `.githooks/pre-push` runs clippy and the unit tests (`SPHERE_CHECKS=off` skips it).
 
 ## Deploy and rollback
-- Swap `dist/sphere-vpn.exe` by rename first (keep a `sphere-vpn.before-<change>.exe`), then restart the task with
-  the restart script named in SPHERE.md. Only the owner deploys.
+- From the live checkout: `scripts/deploy.ps1 -Stage` (all tests, then `dist/sphere-vpn.next.exe`), then
+  `-Go -Change <name>` (swap by rename, restart, health check, automatic way back); `-Rollback -Change <name>` undoes
+  it. Only the owner deploys, so `-Go` and `-Rollback` need the owner's word.
 
 ## Never
 - Never hand out or log the internal UUIDs (`users`) or `internalPath`: devices get their own UUIDs, and the panel
