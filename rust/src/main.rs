@@ -15,6 +15,8 @@ mod auth;
 mod config;
 mod devices;
 mod history;
+#[cfg(test)]
+mod leak_test;
 mod owners;
 mod probe;
 mod sphere_auth;
@@ -545,25 +547,25 @@ fn traffic() -> Value {
 // Ends the connections that went out through the default-exit selectors on an exit less private
 // than `exit`, so switching to Tor doesn't leave open connections on WARP or Direct.
 fn close_less_private(exit: &str) {
-    let Ok(Some(c)) = api("GET", "/connections", None) else { return };
-    let rank = config::privacy_rank(exit);
-    let mut closed = 0;
-    for x in c.get("connections").and_then(Value::as_array).into_iter().flatten() {
-        let chains: Vec<&str> = x.get("chains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-        let via_default = chains.iter().any(|c| *c == "exit" || *c == "udp-exit");
-        let leaf = chains.first().copied().unwrap_or("");
-        let Some(id) = x.get("id").and_then(Value::as_str) else { continue };
-        if via_default && EXITS.contains(&leaf) && config::privacy_rank(leaf) < rank
-            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            if api("DELETE", &format!("/connections/{id}"), None).is_ok() { closed += 1; }
+    let mut tries = 0;
+    let c = loop {
+        match api("GET", "/connections", None) {
+            Ok(Some(c)) => break c,
+            r if tries == 2 => {
+                log!("could not list the open connections ({}): some may still use a less private exit than {exit}", r.err().unwrap_or_default());
+                return;
+            }
+            _ => { tries += 1; std::thread::sleep(Duration::from_millis(500)); }
         }
-    }
+    };
+    let closed = config::less_private(&c, exit).iter().filter(|id| api("DELETE", &format!("/connections/{id}"), None).is_ok()).count();
     if closed > 0 { log!("closed {closed} connection(s) still on a less private exit than {exit}"); }
 }
 
 // Switches the default exit. The two selectors change in the order exit_plan gives; if one
 // change fails, the ones already made are undone. Memory and state.json change only after
-// sing-box took the switch and the file is saved.
+// sing-box took the switch and the files are saved: sing-box.json too, so that a sing-box that
+// crashes and restarts comes back on this exit and not on the one the panel started with.
 fn set_exit(exit: &str) -> Result<(), String> {
     let a = app();
     let _one = lock(&a.mutate);
@@ -586,9 +588,10 @@ fn set_exit(exit: &str) -> Result<(), String> {
     }
     let mut st = lock(&a.state).clone();
     st.insert("exit".into(), Value::from(exit));
-    if let Err(e) = config::save_state(&a.paths, &st) {
+    if let Err(e) = config::save_sing_box(&a.paths, &st, &a.ports).and_then(|_| config::save_state(&a.paths, &st)) {
         undo(&plan);
-        return Err(format!("cannot save state.json: {e}"));
+        if let Err(e) = config::save_sing_box(&a.paths, &lock(&a.state).clone(), &a.ports) { log!("could not put sing-box.json back: {e}"); }
+        return Err(format!("cannot save the new exit: {e}"));
     }
     *lock(&a.state) = st;
     if config::privacy_rank(exit) > config::privacy_rank(&old_exit) { close_less_private(exit); }
@@ -1811,9 +1814,12 @@ fn main() {
         }
     }
     let written = config::save_state(&paths, &state)
-        .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.sing_box_json()), pretty(&config::sing_box_config(&state, &ports, &paths)).as_bytes()))
+        .and_then(|_| config::save_sing_box(&paths, &state, &ports))
         .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.torrc()), config::torrc(&state, &ports, &paths).as_bytes()));
     if let Err(e) = written { log!("cannot write the settings in {}: {e}; exiting", paths.data); std::process::exit(1); }
+    // Left by older versions, and wrong as soon as the exit is switched: an older exe put back
+    // must start on the exit in state.json too.
+    let _ = fs::remove_file(paths.cache_db());
     let results = match fs::read_to_string(paths.results()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         Some(Value::Object(m)) => m,
         _ => Map::new(),

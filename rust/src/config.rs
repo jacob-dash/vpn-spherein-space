@@ -37,14 +37,15 @@ pub struct Ports {
     pub tor_socks: u16,   // tor.exe's own SOCKS port
     pub tor_control: u16,
     pub api: u16,         // sing-box clash API (loopback, secret)
+    pub tor_dns: u16,     // tor.exe's own DNSPort (UDP): lookups from the Tor profile
 }
 
-pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095 };
+pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054 };
 
 impl Ports {
-    /// SPHERE_VPN_TEST_PORTS (nine ports, comma separated, in the order above) is for a test
+    /// SPHERE_VPN_TEST_PORTS (ten ports, comma separated, in the order above) is for a test
     /// copy next to the live panel; the bool says whether it is set. A list that isn't exactly
-    /// nine ports is refused instead of quietly falling back to the live ones.
+    /// ten ports is refused instead of quietly falling back to the live ones.
     pub fn load() -> Result<(Ports, bool), String> {
         match std::env::var("SPHERE_VPN_TEST_PORTS") {
             Err(_) => Ok((LIVE_PORTS, false)),
@@ -54,14 +55,14 @@ impl Ports {
     pub fn parse(v: &str) -> Result<Ports, String> {
         let p: Vec<u16> = v.split(',').map(|x| x.trim().parse::<u16>()).collect::<Result<_, _>>()
             .map_err(|_| format!("SPHERE_VPN_TEST_PORTS={v:?} is not a list of ports"))?;
-        if p.len() != 9 || p.contains(&0) {
-            return Err(format!("SPHERE_VPN_TEST_PORTS needs nine ports, got {v:?}"));
+        if p.len() != 10 || p.contains(&0) {
+            return Err(format!("SPHERE_VPN_TEST_PORTS needs ten ports, got {v:?}"));
         }
-        let live = [8850, 8851, 2080, 2081, 2082, 2083, 9052, 9053, 9095];
+        let live = [8850, 8851, 2080, 2081, 2082, 2083, 9052, 9053, 9095, 9054];
         if let Some(x) = p.iter().find(|x| live.contains(x)) {
             return Err(format!("SPHERE_VPN_TEST_PORTS uses port {x}, which the live panel owns"));
         }
-        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8] })
+        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9] })
     }
 }
 
@@ -108,6 +109,8 @@ impl Paths {
     pub fn sing_box_json(&self) -> String { join(&self.data, "sing-box.json") }
     pub fn torrc(&self) -> String { join(&self.data, "torrc") }
     pub fn remote_test(&self) -> String { join(&self.data, "remote-test.json") }
+    /// sing-box's cache file, written by versions before 2026-12-24.
+    pub fn cache_db(&self) -> String { join(&self.data, "cache.db") }
     pub fn children(&self) -> String { join(&self.data, "children.pids") }
     pub fn history(&self) -> String { join(&self.data, "history.jsonl") }
     pub fn device_stats(&self) -> String { join(&self.data, "device-stats.json") }
@@ -258,7 +261,16 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     let field = |k: &str| w.get(k).and_then(Value::as_str).unwrap_or("undefined").to_string();
 
     let mut rules: Vec<Value> = vec![
+        // The WARP endpoint is an inbound too: a packet to our own WARP address, from Cloudflare's
+        // side or from a device's own tunnel, comes in here, and sing-box rewrites that address to
+        // 127.0.0.1. Without this rule it would leave by the default exit, with Direct to this PC.
+        json!({ "inbound": ["warp"], "action": "reject" }),
+        // Before the sniffer: after it, a domain rule sees the Host or SNI in the request instead
+        // of the name asked for, and "localhost" with another Host got through.
+        json!({ "domain": ["localhost"], "domain_suffix": [".localhost"], "action": "reject" }),
         json!({ "action": "sniff" }),
+        // A device's own DNS packets (over UDP or TCP, to any resolver) are answered by the servers
+        // under "dns" below, which its profile picks.
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
     // Nothing that comes in over the tunnel may reach this PC or the home network.
@@ -271,10 +283,9 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
     // connection back to this PC's own loopback, so a request can't loop through sing-box into
     // itself (or into another local service) over Direct. Nothing needs a proxy to reach localhost.
-    rules.push(json!({ "inbound": LOCAL_INBOUNDS, "ip_cidr": LOOPBACK,
-        "domain": ["localhost"], "domain_suffix": [".localhost"], "action": "reject" }));
+    rules.push(json!({ "inbound": LOCAL_INBOUNDS, "ip_cidr": LOOPBACK, "action": "reject" }));
     // That rule sees only what the program typed. A public name that points at 127.0.0.1 would
-    // still get through Direct, so names are resolved here (over DoH through WARP) and the
+    // still get through Direct, so names are resolved here (see "dns" below) and the
     // address checked again. Tor-only (2082) keeps its names unresolved: the Tor exit resolves them.
     // The default-exit proxy (2080) resolves too, also while Tor is the default, like the
     // remote Default-exit profile does.
@@ -299,12 +310,29 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     json!({
         "log": { "level": "warn", "timestamp": true, "output": join(&paths.data, "sing-box.log") },
         "dns": {
-            // Lookups for WARP and Direct traffic go over DNS-over-HTTPS through WARP, so
-            // the home network never sees them. Tor traffic is never resolved here: the
-            // hostname goes to Tor as-is and the exit resolves it.
+            // Lookups for WARP and Direct traffic go over DNS-over-HTTPS through WARP, so the home
+            // network never sees them. Lookups that follow the default exit (the Default-exit
+            // profile and 2080) take the udp-exit selector: Tor while Tor is the default, else
+            // WARP. The Tor profile and 2082 pass hostnames to Tor as they are; the DNS packets
+            // such a device sends itself go to Tor's own DNSPort, so a Tor exit resolves both.
+            // No server stands in for another: while Tor is down, its lookups fail.
             "servers": [
                 { "type": "https", "tag": "doh", "server": "1.1.1.1", "detour": "warp" },
+                { "type": "https", "tag": "doh-default", "server": "1.1.1.1", "detour": "udp-exit" },
+                { "type": "udp", "tag": "tor-dns", "server": "127.0.0.1", "server_port": ports.tor_dns },
                 { "type": "local", "tag": "boot" },
+            ],
+            "rules": [
+                // DNSPort knows only A, AAAA and PTR. "No such record" for the HTTPS and SVCB
+                // records phones and browsers ask for with every name makes them use the address.
+                { "auth_user": ["tor"], "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR" },
+                { "inbound": ["local-tor"], "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR" },
+                { "auth_user": ["tor"], "action": "route", "server": "tor-dns" },
+                { "inbound": ["local-tor"], "action": "route", "server": "tor-dns" },
+                // Onion names mean nothing to an ordinary resolver, and must not be shown to one.
+                { "domain_suffix": [".onion"], "action": "predefined", "rcode": "NXDOMAIN" },
+                { "auth_user": ["auto"], "action": "route", "server": "doh-default" },
+                { "inbound": ["local"], "action": "route", "server": "doh-default" },
             ],
             "final": "doh",
             "strategy": "prefer_ipv4",
@@ -342,15 +370,23 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         },
         "experimental": {
             "clash_api": { "external_controller": format!("127.0.0.1:{}", ports.api), "secret": s.get("apiSecret").cloned().unwrap_or(Value::Null) },
-            "cache_file": { "enabled": true, "path": join(&paths.data, "cache.db"), "store_fakeip": false },
+            // No cache_file: it would remember the selectors' last position and prefer it to the
+            // "default" here. This file is rewritten with every switch, so it alone decides
+            // which exit a restarted sing-box starts on.
         },
     })
+}
+
+pub fn save_sing_box(paths: &Paths, s: &Map<String, Value>, ports: &Ports) -> std::io::Result<()> {
+    write_atomic(Path::new(&paths.sing_box_json()), pretty(&sing_box_config(s, ports, paths)).as_bytes())
 }
 
 pub fn torrc(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> String {
     let mut lines = vec![
         format!("SocksPort 127.0.0.1:{}", ports.tor_socks),
         format!("ControlPort 127.0.0.1:{}", ports.tor_control),
+        // Answers the DNS packets of Tor-profile devices (sing-box sends them here).
+        format!("DNSPort 127.0.0.1:{}", ports.tor_dns),
         "CookieAuthentication 1".to_string(),
         format!("DataDirectory {}", join(&paths.data, "tor-data")),
         format!("GeoIPFile {}", join(&join(&paths.bin, "tor-data"), "geoip")),
@@ -375,6 +411,21 @@ pub fn privacy_rank(exit: &str) -> u8 {
     match exit { "tor" => 2, "warp" => 1, _ => 0 }
 }
 
+/// The ids of the connections (sing-box's /connections answer) that went out through the
+/// default-exit selectors on an exit less private than `exit`.
+pub fn less_private(connections: &Value, exit: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for x in connections.get("connections").and_then(Value::as_array).into_iter().flatten() {
+        let chains: Vec<&str> = x.get("chains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let via_default = chains.iter().any(|c| *c == "exit" || *c == "udp-exit");
+        let leaf = chains.first().copied().unwrap_or("");
+        let Some(id) = x.get("id").and_then(Value::as_str) else { continue };
+        if via_default && EXITS.contains(&leaf) && privacy_rank(leaf) < privacy_rank(exit)
+            && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { ids.push(id.to_string()); }
+    }
+    ids
+}
+
 /// The selector changes for a new default exit, in the order to apply them, as
 /// (selector, new, old). Moving to Tor sets UDP first; moving away from Tor sets TCP first.
 /// Either way remote UDP is never on a less private exit than TCP while the switch is half done.
@@ -397,11 +448,11 @@ mod tests {
     }
 
     #[test]
-    fn test_ports_must_be_nine_and_not_the_live_ones() {
-        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095").is_ok());
+    fn test_ports_must_be_ten_and_not_the_live_ones() {
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054").is_ok());
         assert!(Ports::parse("18850,18851").is_err());
-        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,x").is_err());
-        assert!(Ports::parse("8850,18851,12080,12081,12082,12083,19052,19053,19095").is_err());
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,x").is_err());
+        assert!(Ports::parse("8850,18851,12080,12081,12082,12083,19052,19053,19095,19054").is_err());
     }
 
     #[test]
