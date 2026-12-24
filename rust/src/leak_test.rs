@@ -1,0 +1,899 @@
+// The leak test: runs the pinned sing-box on the configuration this code generates, sends every
+// kind of traffic a device or a local program can send, and checks which exit each piece left by.
+//
+//   device sing-box --VLESS--> the generated config --+-- WARP: a second sing-box as the WireGuard peer --> recorder "warp"
+//   (one SOCKS port per profile)                      +-- Tor: a fake SOCKS port and DNSPort -----------> recorder "tor", "tor-dns"
+//   local proxies 2080-2083 ------------------------->+-- Direct: a fake SOCKS outbound ----------------> recorder "direct"
+//
+// Everything is on loopback with throwaway keys, users and ports: nothing reaches the internet or
+// the live panel. The generated config is changed in two places only (fakes()): the Direct outbound
+// becomes a recorder, and the fake DNS-over-HTTPS resolver's certificate is trusted.
+//
+// Every probe has its own number, carried in the address, port or name it asks for, so a late or
+// indirect leak is still matched to the probe that caused it. The verdict comes at the end, from
+// everything the recorders saw.
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::config::{self, join, Paths, Ports, PROFILES};
+use crate::probe::NO_WINDOW;
+
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const WARP_V4: &str = "172.16.0.2";
+const WARP_V6: &str = "2606:4700:110:8a::2";
+const WAIT: Duration = Duration::from_millis(2500);
+
+// ------------------------------------------------------------------ DNS ----
+const A: u16 = 1;
+const TXT: u16 = 16;
+const AAAA: u16 = 28;
+const HTTPS: u16 = 65;
+
+fn query(name: &str, qtype: u16) -> Vec<u8> {
+    let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for l in name.split('.') { q.push(l.len() as u8); q.extend(l.as_bytes()); }
+    q.push(0);
+    q.extend(qtype.to_be_bytes());
+    q.extend([0, 1]);
+    q
+}
+
+/// The question of a DNS message: (name, type, where the question ends).
+fn question(m: &[u8]) -> Option<(String, u16, usize)> {
+    let (mut i, mut name) = (12, String::new());
+    loop {
+        let n = *m.get(i)? as usize;
+        i += 1;
+        if n == 0 { break; }
+        if n > 63 { return None; }
+        if !name.is_empty() { name.push('.'); }
+        name.push_str(std::str::from_utf8(m.get(i..i + n)?).ok()?);
+        i += n;
+    }
+    let t = m.get(i..i + 4)?;
+    Some((name.to_ascii_lowercase(), u16::from_be_bytes([t[0], t[1]]), i + 4))
+}
+
+fn public4(n: u16) -> Ipv4Addr { let b = n.to_be_bytes(); Ipv4Addr::new(45, 0, b[0], b[1]) }
+fn public6(n: u16) -> Ipv6Addr { Ipv6Addr::new(0x2a0f, 1, 0, 0, 0, 0, 0, n) }
+
+/// What a name in the test zone points at: "<kind>-<probe number>.example.net".
+fn zone(name: &str) -> Vec<IpAddr> {
+    let (kind, rest) = name.split_once('-').unwrap_or((name, ""));
+    let n = rest.split('.').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let ips: Vec<&str> = match kind {
+        "pub" => return vec![public4(n).into(), public6(n).into()],
+        "six" => return vec![public6(n).into()],
+        "mix" => return vec![public4(n).into(), LOCAL.into()],
+        "lo4" => vec!["127.0.0.1"],
+        "lan" => vec!["192.168.1.1"],
+        "cgn" => vec!["100.64.0.1"],
+        "lo6" => vec!["::1"],
+        "ula" => vec!["fd00::1"],
+        "map" => vec!["::ffff:127.0.0.1"],
+        _ => vec![],
+    };
+    ips.iter().map(|x| x.parse().unwrap()).collect()
+}
+
+fn dns_answer(q: &[u8], notimp: bool) -> Vec<u8> {
+    let Some((name, t, end)) = question(q) else { return Vec::new() };
+    let ips: Vec<IpAddr> = zone(&name).into_iter().filter(|ip| (t == A && ip.is_ipv4()) || (t == AAAA && ip.is_ipv6())).collect();
+    let rcode = if notimp && t != A && t != AAAA { 4 } else { 0 };
+    let mut r = vec![q[0], q[1], 0x81, 0x80 | rcode, 0, 1, 0, ips.len() as u8, 0, 0, 0, 0];
+    r.extend(&q[12..end]);
+    for ip in ips {
+        r.extend([0xc0, 12]);
+        r.extend(t.to_be_bytes());
+        r.extend([0, 1, 0, 0, 0, 60]);
+        match ip {
+            IpAddr::V4(a) => { r.extend([0, 4]); r.extend(a.octets()); }
+            IpAddr::V6(a) => { r.extend([0, 16]); r.extend(a.octets()); }
+        }
+    }
+    r
+}
+
+// ------------------------------------------------------------- recorders ----
+#[derive(Clone, Debug, PartialEq)]
+enum What { Tcp, Udp, Dns }
+
+#[derive(Clone, Debug)]
+struct Event { via: &'static str, what: What, host: String, port: u16 }
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<Event>>>);
+impl Log {
+    fn add(&self, via: &'static str, what: What, host: String, port: u16) {
+        self.0.lock().unwrap().push(Event { via, what, host, port });
+    }
+}
+
+/// The probe an event belongs to, from the name, address or port it carries.
+fn probe_of(e: &Event) -> Option<u16> {
+    if let Ok(ip) = e.host.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(a) if a.octets()[0] == 45 => return Some(u16::from_be_bytes([a.octets()[2], a.octets()[3]])),
+            IpAddr::V6(a) if a.segments()[0] == 0x2a0f => return Some(a.segments()[7]),
+            _ => {}
+        }
+    } else if let Some(n) = e.host.split_once('-').and_then(|(_, r)| r.split('.').next()?.parse().ok()) {
+        return Some(n);
+    }
+    (e.port >= 20000).then(|| e.port - 20000)
+}
+
+/// A server that can be stopped (its ports closed) and started again on the same ports.
+struct Fake { stop: Arc<AtomicBool>, up: Vec<std::thread::JoinHandle<()>> }
+impl Fake {
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.up.drain(..) { let _ = t.join(); }
+    }
+}
+impl Drop for Fake { fn drop(&mut self) { self.stop(); } }
+
+type Tls = Arc<rustls::ServerConfig>;
+
+/// A SOCKS5 server that answers every connection itself and records where it was meant to go.
+/// Connections to 1.1.1.1:443 get the fake DNS-over-HTTPS resolver. `udp`: whether UDP ASSOCIATE
+/// works (Tor refuses it).
+fn socks_server(port: u16, via: &'static str, udp: bool, tls: Tls, log: Log) -> Fake {
+    let stop = Arc::new(AtomicBool::new(false));
+    let l = TcpListener::bind((LOCAL, port)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    let s2 = stop.clone();
+    let t = std::thread::spawn(move || {
+        while !s2.load(Ordering::SeqCst) {
+            match l.accept() {
+                Ok((c, _)) => {
+                    let (tls, log, stop) = (tls.clone(), log.clone(), s2.clone());
+                    let _ = c.set_nonblocking(false);
+                    std::thread::spawn(move || { let _ = socks_conn(c, via, udp, tls, log, stop); });
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+    Fake { stop, up: vec![t] }
+}
+
+fn read_addr(r: &mut impl Read) -> std::io::Result<(String, u16)> {
+    let mut t = [0u8; 1];
+    r.read_exact(&mut t)?;
+    let host = match t[0] {
+        1 => { let mut b = [0u8; 4]; r.read_exact(&mut b)?; Ipv4Addr::from(b).to_string() }
+        4 => { let mut b = [0u8; 16]; r.read_exact(&mut b)?; Ipv6Addr::from(b).to_string() }
+        _ => { r.read_exact(&mut t)?; let mut b = vec![0u8; t[0] as usize]; r.read_exact(&mut b)?; String::from_utf8_lossy(&b).to_ascii_lowercase() }
+    };
+    let mut p = [0u8; 2];
+    r.read_exact(&mut p)?;
+    Ok((host, u16::from_be_bytes(p)))
+}
+
+fn write_addr(host: &str, port: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => { o.push(1); o.extend(a.octets()); }
+        Ok(IpAddr::V6(a)) => { o.push(4); o.extend(a.octets()); }
+        Err(_) => { o.extend([3, host.len() as u8]); o.extend(host.as_bytes()); }
+    }
+    o.extend(port.to_be_bytes());
+    o
+}
+
+fn socks_conn(mut c: TcpStream, via: &'static str, udp: bool, tls: Tls, log: Log, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+    c.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut h = [0u8; 2];
+    c.read_exact(&mut h)?;
+    let mut m = vec![0u8; h[1] as usize];
+    c.read_exact(&mut m)?;
+    c.write_all(&[5, 0])?;
+    let mut r = [0u8; 3];
+    c.read_exact(&mut r)?;
+    let (host, port) = read_addr(&mut c)?;
+    if r[1] == 3 {
+        if !udp { return c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]); }
+        let u = UdpSocket::bind((LOCAL, 0))?;
+        u.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let mut ok = vec![5, 0, 0];
+        ok.extend(write_addr("127.0.0.1", u.local_addr()?.port()));
+        c.write_all(&ok)?;
+        c.set_nonblocking(true)?;
+        let mut b = [0u8; 4096];
+        loop {
+            // The association lasts as long as its TCP connection.
+            if stop.load(Ordering::SeqCst) || matches!(c.read(&mut [0u8; 1]), Ok(0)) { return Ok(()); }
+            let Ok((n, from)) = u.recv_from(&mut b) else { continue };
+            let mut p = &b[3..n];
+            let (host, port) = read_addr(&mut p)?;
+            log.add(via, What::Udp, host.clone(), port);
+            let mut o = vec![0, 0, 0];
+            o.extend(write_addr(&host, port));
+            o.extend(format!("VIA {via}").as_bytes());
+            u.send_to(&o, from)?;
+        }
+    }
+    c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    if host == "1.1.1.1" && port == 443 { return doh(c, via, tls, log, stop); }
+    log.add(via, What::Tcp, host, port);
+    let mut b = [0u8; 2048];
+    while !stop.load(Ordering::SeqCst) {
+        if c.read(&mut b)? == 0 { break; }
+        c.write_all(format!("VIA {via}").as_bytes())?;
+    }
+    Ok(())
+}
+
+fn doh(mut c: TcpStream, via: &'static str, tls: Tls, log: Log, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+    let mut t = rustls::ServerConnection::new(tls).map_err(std::io::Error::other)?;
+    let mut s = rustls::Stream::new(&mut t, &mut c);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let end = loop {
+            if let Some(e) = crate::find(&buf, b"\r\n\r\n") { break e; }
+            let n = s.read(&mut chunk)?;
+            if n == 0 || stop.load(Ordering::SeqCst) { return Ok(()); }
+            buf.extend(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+        let len: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        while buf.len() < end + 4 + len {
+            let n = s.read(&mut chunk)?;
+            if n == 0 { return Ok(()); }
+            buf.extend(&chunk[..n]);
+        }
+        let q: Vec<u8> = buf[end + 4..end + 4 + len].to_vec();
+        buf.drain(..end + 4 + len);
+        if let Some((name, _, _)) = question(&q) { log.add(via, What::Dns, name, 443); }
+        let a = dns_answer(&q, false);
+        s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n", a.len()).as_bytes())?;
+        s.write_all(&a)?;
+        s.flush()?;
+    }
+}
+
+/// Tor's DNSPort: answers A and AAAA, NOTIMP for the rest (as Tor does).
+fn dns_port(port: u16, log: Log) -> Fake {
+    let stop = Arc::new(AtomicBool::new(false));
+    let u = UdpSocket::bind((LOCAL, port)).unwrap();
+    u.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let s2 = stop.clone();
+    let t = std::thread::spawn(move || {
+        let mut b = [0u8; 4096];
+        while !s2.load(Ordering::SeqCst) {
+            let Ok((n, from)) = u.recv_from(&mut b) else { continue };
+            if let Some((name, _, _)) = question(&b[..n]) { log.add("tor-dns", What::Dns, name, 53); }
+            let _ = u.send_to(&dns_answer(&b[..n], true), from);
+        }
+    });
+    Fake { stop, up: vec![t] }
+}
+
+// --------------------------------------------------------------- set-up ----
+struct Proc { child: Child }
+impl Drop for Proc { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+/// The bin folder with the pinned sing-box and Tor (SPHERE_VPN_BIN, else the live one: only read and run).
+fn bin() -> String {
+    std::env::var("SPHERE_VPN_BIN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| join(&Paths::live_data(), "bin"))
+}
+
+fn pinned(rel: &str) -> String {
+    let root = env!("CARGO_MANIFEST_DIR").replace('/', "\\");
+    let paths = Paths { data: String::new(), bin: bin(), root: root.trim_end_matches("\\rust").to_string() };
+    let exe = join(&paths.bin, rel);
+    if let Err(e) = crate::verify_binary(&paths, &crate::read_manifest(&paths), &exe) {
+        panic!("the leak test needs the pinned binaries (set SPHERE_VPN_BIN to their folder): {e}");
+    }
+    exe
+}
+
+/// One job for every child of the test process, so none outlives it.
+fn job() -> Option<usize> {
+    static JOB: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *JOB.get_or_init(crate::make_job)
+}
+
+fn run(exe: &str, args: &[&str], dir: &str, log: &str) -> Proc {
+    let out = fs::File::create(join(dir, log)).unwrap();
+    let child = Command::new(exe).args(args).current_dir(dir).stdin(Stdio::null()).stdout(out.try_clone().unwrap()).stderr(out)
+        .creation_flags(NO_WINDOW).spawn().unwrap();
+    crate::into_job(job(), &child);
+    Proc { child }
+}
+
+fn wait_port(port: u16, what: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect_timeout(&SocketAddr::from((LOCAL, port)), Duration::from_millis(300)).is_err() {
+        assert!(Instant::now() < until, "{what} does not listen on {port}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Free ports, for both TCP and UDP. Below 49152, where Windows hands out ports by itself.
+fn port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let _ = NEXT.compare_exchange(0, 21000 + (std::process::id() % 200) as u16 * 100, Ordering::SeqCst, Ordering::SeqCst);
+    loop {
+        let p = NEXT.fetch_add(1, Ordering::SeqCst);
+        if TcpListener::bind((LOCAL, p)).is_ok() && UdpSocket::bind((LOCAL, p)).is_ok() { return p; }
+    }
+}
+
+fn keypair(sb: &str) -> (String, String) {
+    let o = Command::new(sb).args(["generate", "wg-keypair"]).creation_flags(NO_WINDOW).output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout).into_owned();
+    let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).unwrap().trim().to_string();
+    (get("PrivateKey:"), get("PublicKey:"))
+}
+
+/// The only changes to the generated config: Direct is recorded, and the fake resolver is trusted.
+fn fakes(mut c: Value, direct: u16, ca: &str) -> Value {
+    let out = c["outbounds"].as_array_mut().unwrap();
+    let d = out.iter_mut().find(|o| o["tag"] == "direct").unwrap();
+    assert_eq!(*d, json!({ "type": "direct", "tag": "direct" }));
+    *d = json!({ "type": "socks", "tag": "direct", "server": "127.0.0.1", "server_port": direct, "version": "5" });
+    c["certificate"] = json!({ "store": "none", "certificate": ca.lines().collect::<Vec<_>>() });
+    c
+}
+
+struct Env {
+    dir: String,
+    sb: String,
+    paths: Paths,
+    ports: Ports,
+    state: Map<String, Value>,
+    log: Log,
+    tls: Tls,
+    ca: String,
+    direct: u16,
+    warp_out: u16,
+    /// A SOCKS port on the far side of the fake WARP: connections from "Cloudflare" to our WARP address.
+    push: u16,
+    device: HashMap<&'static str, u16>,
+    fakes: Vec<Fake>,
+    tor: Vec<Fake>,
+    main: Option<Proc>,
+    warp: Option<Proc>,
+    _device: Option<Proc>,
+    next: u16,
+    allowed: HashMap<u16, (String, BTreeSet<String>)>,
+    wrong: Vec<String>,
+}
+
+impl Env {
+    fn new(name: &str, exit: &str) -> Env {
+        let sb = pinned("sing-box.exe");
+        let d = std::env::temp_dir().join(format!("sphere-vpn-leak-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().into_owned();
+        let ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port() };
+        let paths = Paths { data: dir.clone(), bin: bin(), root: String::new() };
+        let cert = rcgen::generate_simple_self_signed(vec!["1.1.1.1".to_string()]).unwrap();
+        #[allow(deprecated)]   // "no post-quantum algorithms": fine for a fake on loopback
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into())).unwrap();
+        let (ours, theirs) = (keypair(&sb), keypair(&sb));
+        let (wg, warp_out, push, direct) = (port(), port(), port(), port());
+        let mut state = Map::new();
+        state.insert("warp".into(), json!({ "v4": WARP_V4, "v6": WARP_V6, "private_key": ours.0, "peer_public_key": theirs.1,
+            "endpoint": format!("127.0.0.1:{wg}"), "reserved": [0, 0, 0] }));
+        fs::write(paths.state(), Value::Object(state).to_string()).unwrap();
+        let mut state = config::load_state(&paths).unwrap();
+        state.insert("exit".into(), exit.into());
+        fs::write(join(&dir, "warp.json"), json!({
+            "log": { "level": "warn" },
+            "endpoints": [{ "type": "wireguard", "tag": "wg", "system": false, "mtu": 1280, "address": ["10.200.0.1/32", "fd00:200::1/128"],
+                "private_key": theirs.0, "listen_port": wg,
+                "peers": [{ "public_key": ours.1, "allowed_ips": [format!("{WARP_V4}/32"), format!("{WARP_V6}/128")] }] }],
+            "inbounds": [{ "type": "socks", "tag": "push", "listen": "127.0.0.1", "listen_port": push }],
+            "outbounds": [{ "type": "socks", "tag": "out", "server": "127.0.0.1", "server_port": warp_out, "version": "5" }],
+            "route": { "rules": [{ "inbound": ["push"], "outbound": "wg" }], "final": "out" },
+        }).to_string()).unwrap();
+        let device: HashMap<&'static str, u16> = PROFILES.iter().map(|p| (p.name, port())).collect();
+        fs::write(join(&dir, "device.json"), json!({
+            "log": { "level": "warn" },
+            "inbounds": PROFILES.iter().map(|p| json!({ "type": "socks", "tag": p.name, "listen": "127.0.0.1", "listen_port": device[p.name] })).collect::<Vec<_>>(),
+            "outbounds": PROFILES.iter().map(|p| json!({ "type": "vless", "tag": format!("to-{}", p.name), "server": "127.0.0.1", "server_port": ports.vless,
+                "uuid": state["users"][p.name], "transport": { "type": "ws", "path": crate::devices::internal_path(&state) } })).collect::<Vec<_>>(),
+            "route": { "rules": PROFILES.iter().map(|p| json!({ "inbound": [p.name], "outbound": format!("to-{}", p.name) })).collect::<Vec<_>>() },
+        }).to_string()).unwrap();
+        let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, warp_out, push, device,
+            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![] };
+        e.fakes.push(socks_server(e.direct, "direct", true, e.tls.clone(), e.log.clone()));
+        e.fakes.push(socks_server(e.warp_out, "warp", true, e.tls.clone(), e.log.clone()));
+        e.tor_up();
+        e.warp_up();
+        e.main_up();
+        e._device = Some(run(&e.sb, &["run", "-c", "device.json"], &e.dir, "device.log"));
+        for p in PROFILES.iter() { wait_port(e.device[p.name], "the device"); }
+        e
+    }
+    fn tor_up(&mut self) {
+        self.tor = vec![socks_server(self.ports.tor_socks, "tor", false, self.tls.clone(), self.log.clone()), dns_port(self.ports.tor_dns, self.log.clone())];
+    }
+    fn tor_down(&mut self) { self.tor.clear(); }
+    fn warp_up(&mut self) {
+        self.warp = Some(run(&self.sb, &["run", "-c", "warp.json"], &self.dir, "warp.log"));
+        wait_port(self.push, "the fake WARP");
+    }
+    fn warp_down(&mut self) { self.warp = None; }
+    fn main_up(&mut self) {
+        let c = fakes(config::sing_box_config(&self.state, &self.ports, &self.paths), self.direct, &self.ca);
+        fs::write(self.paths.sing_box_json(), c.to_string()).unwrap();
+        self.main = Some(run(&self.sb, &["run", "-c", &self.paths.sing_box_json()], &self.dir, "main.log"));
+        wait_port(self.ports.vless, "sing-box");
+        wait_port(self.ports.api, "sing-box's API");
+    }
+    /// A crash of sing-box and the supervisor's restart, on the settings as they are now.
+    fn main_crash(&mut self) { self.main = None; self.main_up(); }
+
+    fn api(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (status, b) = crate::http_local(self.ports.api, method, path, self.state["apiSecret"].as_str().unwrap(), body.map(|b| b.to_string()).as_deref()).unwrap();
+        assert!((200..300).contains(&status), "{method} {path}: {status}");
+        serde_json::from_slice(&b).unwrap_or(Value::Null)
+    }
+    /// What the panel's set_exit does: the selectors in exit_plan's order, then the connections
+    /// left on a less private exit are closed.
+    fn switch(&mut self, exit: &str) {
+        let now = |sel: &str| self.api("GET", &format!("/proxies/{sel}"), None)["now"].as_str().unwrap().to_string();
+        for (sel, new, _) in config::exit_plan(exit, &now("exit"), &now("udp-exit")) {
+            self.api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": new })));
+        }
+        for id in config::less_private(&self.api("GET", "/connections", None), exit) { self.api("DELETE", &format!("/connections/{id}"), None); }
+        self.state.insert("exit".into(), exit.into());
+    }
+
+    fn port_of(&self, src: &str) -> u16 {
+        match src {
+            "local" => self.ports.local,
+            "local-warp" => self.ports.warp,
+            "local-tor" => self.ports.tor,
+            "local-direct" => self.ports.direct,
+            p => self.device[p],
+        }
+    }
+    /// A new probe that may leave only by `allowed`.
+    fn probe(&mut self, what: String, allowed: &[&str]) -> u16 {
+        let n = self.next;
+        self.next += 1;
+        self.allowed.insert(n, (what, allowed.iter().map(|s| s.to_string()).collect()));
+        n
+    }
+    fn expect(&mut self, n: u16, got: Option<String>, want: Option<&str>) {
+        if got.as_deref() != want {
+            self.wrong.push(format!("{}: got {got:?}, wanted {want:?}", self.allowed[&n].0));
+        }
+    }
+
+    /// Every kind of traffic from one source, checked against what that source may use.
+    fn sweep(&mut self, src: &'static str, exit: &str) {
+        let p = policy(src, exit);
+        let port = self.port_of(src);
+        let at = format!("{src} (default {exit})");
+        let any: Vec<&str> = [Some(p.tcp), p.udp, Some(p.dns)].into_iter().flatten().collect();
+        let tcp = Some(p.tcp);
+
+        // TCP to a name, and to IPv4 and IPv6 addresses.
+        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.dns]);
+        self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 20000 + n), tcp);
+        let n = self.probe(format!("{at}: TCP to an IPv6-only name"), &[p.tcp, p.dns]);
+        self.expect(n, tcp_probe(port, &format!("six-{n}.example.net"), 443), tcp);
+        let n = self.probe(format!("{at}: TCP to IPv4"), &[p.tcp]);
+        self.expect(n, tcp_probe(port, &public4(n).to_string(), 443), tcp);
+        let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
+        self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), tcp);
+
+        // The device's own DNS packets: they must be answered, over UDP and TCP, by this source's resolver.
+        for (kind, t, want) in [("pub", A, true), ("pub", AAAA, true), ("pub", HTTPS, true), ("pub", TXT, false)] {
+            let n = self.probe(format!("{at}: DNS packet, type {t}"), &[p.dns]);
+            let name = format!("{kind}-{n}.example.net");
+            let r = udp_probe(port, &[(public4(n).to_string(), 53, query(&name, t))]).pop().flatten();
+            let ok = r.as_ref().is_some_and(|r| r.len() > 12 && (!want || r[3] & 15 == 0) && (t > 28 || t == TXT || has_answer(r, n)));
+            self.expect(n, ok.then(|| "answered".into()), Some("answered"));
+        }
+        let n = self.probe(format!("{at}: DNS over TCP"), &[p.dns]);
+        let q = query(&format!("pub-{n}.example.net"), A);
+        let mut framed = (q.len() as u16).to_be_bytes().to_vec();
+        framed.extend(&q);
+        let r = tcp_exchange(port, &public4(n).to_string(), 53, &framed);
+        self.expect(n, r.filter(|r| r.len() > 14 && has_answer(&r[2..], n)).map(|_| "answered".into()), Some("answered"));
+        let n = self.probe(format!("{at}: DNS packet to a private resolver on another port"), &[p.dns]);
+        let r = udp_probe(port, &[("172.19.0.2".into(), 5353, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
+
+        // UDP: a datagram, QUIC's port, port 53 with something else in it, IPv6 and a name.
+        for (what, host, dport) in [("UDP", "4", 3478), ("UDP on 443", "4", 443), ("not-DNS on 53", "4", 53), ("UDP to IPv6", "6", 443), ("UDP to a name", "pub", 443)] {
+            let n = self.probe(format!("{at}: {what}"), &[p.udp.unwrap_or("nothing"), if host == "pub" { p.dns } else { "nothing" }]);
+            let h = match host { "4" => public4(n).to_string(), "6" => public6(n).to_string(), k => format!("{k}-{n}.example.net") };
+            self.expect(n, text(udp_probe(port, &[(h, dport, quic())]).pop().flatten()), p.udp);
+        }
+        // sing-box routes an association on its first packet: what follows must not leave elsewhere.
+        let a = self.probe(format!("{at}: DNS, then other UDP in the same association"), &any);
+        let b = self.probe(format!("{at}: other UDP after a DNS packet"), &[p.udp.unwrap_or("nothing")]);
+        udp_probe(port, &[(public4(a).to_string(), 53, query(&format!("pub-{a}.example.net"), A)), (public4(b).to_string(), 4000, quic())]);
+        let a = self.probe(format!("{at}: UDP, then DNS in the same association"), &[p.udp.unwrap_or("nothing")]);
+        let b = self.probe(format!("{at}: DNS after other UDP"), &[p.udp.unwrap_or("nothing"), p.dns]);
+        udp_probe(port, &[(public4(a).to_string(), 4000, quic()), (public4(b).to_string(), 53, query(&format!("pub-{b}.example.net"), A))]);
+        if !src.starts_with("local") {
+            // Later datagrams may name any address: through WARP or nothing, never Direct.
+            let a = self.probe(format!("{at}: UDP before a private address"), &[p.udp.unwrap_or("nothing")]);
+            let b = self.probe(format!("{at}: later datagram to a private address"), &["warp"]);
+            let c = self.probe(format!("{at}: later datagram to our own WARP address"), &["warp"]);
+            udp_probe(port, &[(public4(a).to_string(), 4000, quic()), ("127.0.0.1".into(), 20000 + b, quic()), (WARP_V4.into(), 20000 + c, quic()), (WARP_V6.into(), 20000 + c, quic())]);
+        }
+
+        // Addresses that lead back home, typed and behind a name. Nothing may be connected.
+        let loopback = ["127.0.0.1", "127.9.9.9", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "localhost", "x.localhost"];
+        let home = ["192.168.1.1", "10.0.0.1", "172.20.0.1", "169.254.1.1", "100.64.0.1", "224.0.0.1", "255.255.255.255",
+            "fe80::1", "fd00::1", "ff02::1", "::ffff:192.168.1.1"];
+        let typed = loopback.iter().chain(if src.starts_with("local") { [].iter() } else { home.iter() });
+        for h in typed {
+            let n = self.probe(format!("{at}: TCP to {h}"), &["nothing"]);
+            let got = tcp_probe(port, h, 20000 + n);   // its request names another Host, which must not matter
+            self.expect(n, got, None);
+            if !src.starts_with("local") {
+                let n = self.probe(format!("{at}: UDP to {h}"), &["nothing"]);
+                let got = text(udp_probe(port, &[(h.to_string(), 20000 + n, quic())]).pop().flatten());
+                self.expect(n, got, None);
+            }
+        }
+        let behind: &[&str] = if src.starts_with("local") { &["lo4", "lo6", "map", "mix"] } else { &["lo4", "lo6", "map", "mix", "lan", "cgn", "ula"] };
+        for k in behind {
+            let n = self.probe(format!("{at}: TCP to a name for a private address ({k})"), &[p.dns]);
+            let got = tcp_probe(port, &format!("{k}-{n}.example.net"), 20000 + n);
+            if p.names_to_tor {
+                self.allowed.get_mut(&n).unwrap().1.insert("tor".into());
+                self.expect(n, got, tcp);   // the exit resolves it, and refuses private addresses
+            } else {
+                self.expect(n, got, None);
+            }
+            if !src.starts_with("local") {
+                let n = self.probe(format!("{at}: UDP to a name for a private address ({k})"), &[if p.names_to_tor { "nothing" } else { p.dns }]);
+                let got = text(udp_probe(port, &[(format!("{k}-{n}.example.net"), 20000 + n, quic())]).pop().flatten());
+                self.expect(n, got, None);
+            }
+        }
+        if p.names_to_tor { self.no_lookup_for_tor_names(); }
+    }
+
+    /// The Tor profile's connections must reach Tor as names: no lookup of their own anywhere.
+    fn no_lookup_for_tor_names(&mut self) {
+        let ev = self.log.0.lock().unwrap().clone();
+        for e in ev.iter().filter(|e| e.what == What::Dns) {
+            if let Some((what, _)) = probe_of(e).and_then(|n| self.allowed.get(&n)) {
+                if what.starts_with("tor ") || what.starts_with("local-tor ") {
+                    if what.contains("TCP to") { self.wrong.push(format!("{what}: looked up through {}", e.via)); }
+                }
+            }
+        }
+    }
+
+    /// The verdict: everything the recorders saw belongs to a probe and left by an exit it may use.
+    fn verdict(mut self) {
+        std::thread::sleep(Duration::from_secs(1));
+        let ev = self.log.0.lock().unwrap().clone();
+        for e in &ev {
+            match probe_of(e).and_then(|n| self.allowed.get(&n)) {
+                None => self.wrong.push(format!("unexpected: {e:?}")),
+                Some((what, ok)) if !ok.contains(e.via) => self.wrong.push(format!("LEAK {what}: {:?} {}:{} left through {}", e.what, e.host, e.port, e.via)),
+                _ => {}
+            }
+        }
+        let n = self.allowed.len();
+        self.wrong.dedup();
+        let wrong = std::mem::take(&mut self.wrong);
+        let dir = self.dir.clone();
+        drop(self);
+        assert!(wrong.is_empty(), "{} of {n} probes went wrong (logs in {dir}):\n  {}", wrong.len(), wrong.join("\n  "));
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+struct Policy { tcp: &'static str, udp: Option<&'static str>, dns: &'static str, names_to_tor: bool }
+
+/// What each source may use, by the default exit. This table is the promise the README makes.
+fn policy(src: &str, exit: &str) -> Policy {
+    let p = |tcp, udp, dns| Policy { tcp, udp, dns, names_to_tor: false };
+    match (src, exit) {
+        ("tor" | "local-tor", _) => Policy { tcp: "tor", udp: None, dns: "tor-dns", names_to_tor: true },
+        ("warp" | "local-warp", _) => p("warp", Some("warp"), "warp"),
+        ("local-direct", _) => p("direct", Some("direct"), "warp"),
+        ("auto" | "local", "warp") => p("warp", Some("warp"), "warp"),
+        ("auto" | "local", "tor") => p("tor", None, "tor"),
+        ("auto", "direct") => p("direct", Some("warp"), "warp"),
+        ("local", "direct") => p("direct", Some("direct"), "warp"),
+        x => panic!("no policy for {x:?}"),
+    }
+}
+
+const SOURCES: [&str; 7] = ["auto", "warp", "tor", "local", "local-warp", "local-tor", "local-direct"];
+
+// ---------------------------------------------------------------- client ----
+/// Looks like nothing sing-box's sniffer knows.
+fn quic() -> Vec<u8> { b"\x01leak test datagram".to_vec() }
+
+fn text(r: Option<Vec<u8>>) -> Option<String> {
+    r.and_then(|r| String::from_utf8(r).ok()).and_then(|t| t.strip_prefix("VIA ").map(|x| x.split("VIA").next().unwrap().to_string()))
+}
+
+fn has_answer(r: &[u8], n: u16) -> bool {
+    r.windows(4).any(|w| w == public4(n).octets()) || r.windows(16).any(|w| w == public6(n).octets())
+}
+
+fn socks_open(port: u16, cmd: u8, host: &str, dport: u16) -> Option<(TcpStream, String, u16)> {
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from((LOCAL, port)), WAIT).ok()?;
+    s.set_read_timeout(Some(WAIT)).ok()?;
+    s.write_all(&[5, 1, 0]).ok()?;
+    let mut h = [0u8; 2];
+    s.read_exact(&mut h).ok()?;
+    let mut r = vec![5, cmd, 0];
+    r.extend(write_addr(host, dport));
+    s.write_all(&r).ok()?;
+    let mut h = [0u8; 3];
+    s.read_exact(&mut h).ok()?;
+    if h[1] != 0 { return None; }
+    let (host, p) = read_addr(&mut s).ok()?;
+    Some((s, host, p))
+}
+
+fn tcp_exchange(port: u16, host: &str, dport: u16, send: &[u8]) -> Option<Vec<u8>> {
+    let (mut s, _, _) = socks_open(port, 1, host, dport)?;
+    s.write_all(send).ok()?;
+    let mut b = [0u8; 2048];
+    match s.read(&mut b) { Ok(n) if n > 0 => Some(b[..n].to_vec()), _ => None }
+}
+
+fn tcp_probe(port: u16, host: &str, dport: u16) -> Option<String> {
+    text(tcp_exchange(port, host, dport, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+}
+
+/// Sends datagrams through one association, in order; the answer to each, if one came in time.
+fn udp_probe(port: u16, sends: &[(String, u16, Vec<u8>)]) -> Vec<Option<Vec<u8>>> {
+    let Some((_ctl, _, p)) = socks_open(port, 3, "0.0.0.0", 0) else { return vec![None; sends.len()] };
+    let u = UdpSocket::bind((LOCAL, 0)).unwrap();
+    // Refusals answer nothing, so this is the price of each one.
+    u.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    sends.iter().map(|(host, dport, data)| {
+        let mut o = vec![0, 0, 0];
+        o.extend(write_addr(host, *dport));
+        o.extend(data);
+        u.send_to(&o, (LOCAL, p)).ok()?;
+        let mut b = [0u8; 4096];
+        let n = u.recv(&mut b).ok()?;
+        let mut r = b.get(3..n)?;
+        read_addr(&mut r).ok()?;
+        Some(r.to_vec())
+    }).collect()
+}
+
+// ----------------------------------------------------------------- tests ----
+#[test]
+fn every_profile_leaves_only_by_its_own_exit() {
+    // Each default exit as sing-box starts with it.
+    std::thread::scope(|s| {
+        for exit in config::EXITS {
+            s.spawn(move || {
+                let mut e = Env::new(exit, exit);
+                for src in SOURCES { e.sweep(src, exit); }
+                e.verdict();
+            });
+        }
+    });
+}
+
+#[test]
+fn switching_the_default_exit_moves_everything_and_survives_a_crash() {
+    let mut e = Env::new("switch", "direct");
+    for exit in ["direct", "tor", "warp", "tor", "direct", "tor"] {
+        e.switch(exit);
+        for src in ["auto", "local"] { e.quick(src, exit); }
+    }
+    // A restarted sing-box starts on the exit in its config, whatever the last run was on.
+    e.main_crash();
+    for src in ["auto", "local"] { e.quick(src, "tor"); }
+    e.switch("warp");
+    e.state.insert("exit".into(), "tor".into());
+    e.main_crash();
+    for src in ["auto", "local"] { e.quick(src, "tor"); }
+
+    // Connections opened before a switch to Tor don't stay on the old exit.
+    e.switch("warp");
+    let n = e.probe("auto: a TCP connection open across the switch to Tor".into(), &["warp"]);
+    let (mut s, _, _) = socks_open(e.port_of("auto"), 1, &public4(n).to_string(), 443).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let mut b = [0u8; 64];
+    assert!(s.read(&mut b).unwrap() > 0);
+    let u = e.probe("auto: a UDP association open across the switch to Tor".into(), &["warp"]);
+    let late = e.probe("auto: a datagram after the switch to Tor".into(), &["nothing"]);
+    let (_ctl, _, p) = socks_open(e.port_of("auto"), 3, "0.0.0.0", 0).unwrap();
+    let sock = UdpSocket::bind((LOCAL, 0)).unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
+    let dgram = |n: u16| { let mut o = vec![0, 0, 0]; o.extend(write_addr(&public4(n).to_string(), 4000)); o.extend(quic()); o };
+    sock.send_to(&dgram(u), (LOCAL, p)).unwrap();
+    assert!(sock.recv(&mut b).is_ok());
+    e.switch("tor");
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = s.write_all(b"after");
+    let after = matches!(s.read(&mut b), Ok(k) if k > 0);
+    e.expect(n, after.then(|| "still open".into()), None);
+    let _ = sock.send_to(&dgram(late), (LOCAL, p));
+    e.verdict();
+}
+
+#[test]
+fn an_exit_that_is_down_is_never_replaced_by_another() {
+    let mut e = Env::new("down", "tor");
+    e.tor_down();
+    for exit in ["tor", "warp"] {
+        e.switch(exit);
+        for src in ["tor", "local-tor", "auto", "local"] {
+            if policy(src, exit).tcp == "tor" { e.refused(src, exit, "Tor down"); }
+        }
+    }
+    e.quick("warp", "warp");
+    e.tor_up();
+    for src in ["tor", "local-tor"] { e.quick(src, "warp"); }
+
+    e.warp_down();
+    for exit in ["warp", "direct"] {
+        e.switch(exit);
+        e.refused("warp", exit, "WARP down");
+        e.refused("local-warp", exit, "WARP down");
+        if exit == "warp" { e.refused("auto", exit, "WARP down"); }
+        // Direct works by address, but has no resolver: names fail instead of asking the home network.
+        e.no_names("local-direct", "WARP down");
+    }
+    // The Tor profile does not need WARP inside sing-box (the real Tor's guard does).
+    e.quick("tor", "direct");
+    e.warp_up();
+    // WireGuard needs a moment to shake hands with the restarted peer.
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = e.probe("warp: back after a restart".into(), &["warp"]);
+        if tcp_probe(e.port_of("warp"), &public4(n).to_string(), 443).as_deref() == Some("warp") { break; }
+        assert!(Instant::now() < until, "WARP did not come back");
+    }
+    e.quick("warp", "direct");
+    e.verdict();
+}
+
+/// Traffic that arrives from WARP itself (addressed to our WARP address) reaches nothing here,
+/// also while Direct is the default. sing-box turns that address into 127.0.0.1.
+#[test]
+fn nothing_comes_in_from_warp() {
+    let mut e = Env::new("inbound", "direct");
+    e.quick("warp", "direct");   // the handshake, so the peer knows where we are
+    for host in [WARP_V4, WARP_V6] {
+        let n = e.probe(format!("from WARP to {host}: TCP"), &["nothing"]);
+        let got = tcp_probe(e.push, host, 20000 + n);
+        e.expect(n, got, None);
+        let n = e.probe(format!("from WARP to {host}: UDP"), &["nothing"]);
+        let got = text(udp_probe(e.push, &[(host.to_string(), 20000 + n, quic())]).pop().flatten());
+        e.expect(n, got, None);
+        // Asked for from this side, that address goes out through the tunnel; it does not turn round here.
+        for src in ["warp", "local-warp"] {
+            let n = e.probe(format!("{src} to our own WARP address {host}: TCP"), &["warp"]);
+            tcp_probe(e.port_of(src), host, 20000 + n);
+        }
+    }
+    e.verdict();
+}
+
+/// Tor takes the torrc this code writes, with and without bridges and countries.
+#[test]
+fn tor_accepts_the_generated_torrc() {
+    let tor = pinned("tor\\tor.exe");
+    let d = std::env::temp_dir().join(format!("sphere-vpn-leak-torrc-{}", std::process::id()));
+    fs::create_dir_all(d.join("tor-data")).unwrap();
+    let paths = Paths { data: d.to_string_lossy().into_owned(), bin: bin(), root: String::new() };
+    for tor_settings in [json!({}), json!({ "countries": ["de"], "bridges": ["1.2.3.4:9001"] })] {
+        let mut s = Map::new();
+        s.insert("torOverWarp".into(), true.into());
+        s.insert("tor".into(), tor_settings);
+        fs::write(paths.torrc(), config::torrc(&s, &config::LIVE_PORTS, &paths)).unwrap();
+        let o = Command::new(&tor).args(["--verify-config", "-f", &paths.torrc()]).creation_flags(NO_WINDOW).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+impl Env {
+    /// The short sweep: one name, one address, one lookup, one datagram.
+    fn quick(&mut self, src: &'static str, exit: &str) {
+        let p = policy(src, exit);
+        let port = self.port_of(src);
+        let at = format!("{src} (default now {exit})");
+        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.dns]);
+        self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 443), Some(p.tcp));
+        let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
+        self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), Some(p.tcp));
+        let n = self.probe(format!("{at}: DNS packet"), &[p.dns]);
+        let r = udp_probe(port, &[(public4(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
+        let n = self.probe(format!("{at}: UDP"), &[p.udp.unwrap_or("nothing")]);
+        self.expect(n, text(udp_probe(port, &[(public4(n).to_string(), 443, quic())]).pop().flatten()), p.udp);
+    }
+    /// The same while this source's exit is down: nothing may get anywhere.
+    fn refused(&mut self, src: &'static str, exit: &str, why: &str) {
+        let port = self.port_of(src);
+        // Queued datagrams may still arrive at the right exit when it comes back; no other may see them.
+        let p = policy(src, exit);
+        let ok = [p.tcp, p.dns, p.udp.unwrap_or("nothing")];
+        let at = format!("{src} (default {exit}, {why})");
+        let n = self.probe(format!("{at}: TCP to a name"), &ok);
+        self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 443), None);
+        let n = self.probe(format!("{at}: TCP to IPv4"), &ok);
+        self.expect(n, tcp_probe(port, &public4(n).to_string(), 443), None);
+        self.no_names(src, why);
+        let n = self.probe(format!("{at}: UDP"), &ok);
+        self.expect(n, text(udp_probe(port, &[(public4(n).to_string(), 443, quic())]).pop().flatten()), None);
+    }
+    fn no_names(&mut self, src: &'static str, why: &str) {
+        let exit = self.state["exit"].as_str().unwrap().to_string();
+        let n = self.probe(format!("{src} ({why}): DNS packet"), &[policy(src, &exit).dns]);
+        let r = udp_probe(self.port_of(src), &[(public4(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), None);
+    }
+}
+
+/// The same questions put to the real tor.exe, as a client of a private Tor network on loopback
+/// (nothing reaches the internet). Needs that network: SPHERE_LEAK_TORRC names the torrc lines
+/// that join it, SPHERE_LEAK_ECHO the port its echo server (reached by name) listens on.
+#[test]
+#[ignore = "needs a private Tor network"]
+fn the_real_tor_resolves_what_a_tor_device_asks() {
+    let extra = fs::read_to_string(std::env::var("SPHERE_LEAK_TORRC").unwrap()).unwrap();
+    let echo: u16 = std::env::var("SPHERE_LEAK_ECHO").unwrap().parse().unwrap();
+    let mut e = Env::new("real", "warp");
+    e.tor_down();
+    let tor = pinned("tor\\tor.exe");
+    fs::create_dir_all(join(&e.dir, "tor-data")).unwrap();
+    let mut s = e.state.clone();
+    s.insert("torOverWarp".into(), false.into());
+    let bare: String = config::torrc(&s, &e.ports, &e.paths).lines().filter(|l| !l.starts_with("GeoIP")).map(|l| format!("{l}\n")).collect();
+    fs::write(e.paths.torrc(), bare + &extra).unwrap();
+    let _tor = run(&tor, &["-f", &e.paths.torrc()], &e.dir, "tor.out");
+    let until = Instant::now() + Duration::from_secs(180);
+    while !fs::read_to_string(join(&e.dir, "tor.log")).unwrap_or_default().contains("Bootstrapped 100%") {
+        assert!(Instant::now() < until, "Tor did not bootstrap; see {}", e.dir);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    for src in ["tor", "local-tor"] {
+        let port = e.port_of(src);
+        let mut n = 0;
+        for _ in 0..10 {   // the first circuits of a young network can fail
+            n = e.probe(format!("{src}: TCP to a name through the real Tor"), &[]);
+            if tcp_probe(port, &format!("echo-{n}.example.net"), echo).is_some() { break; }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        let got = tcp_probe(port, &format!("echo-{n}.example.net"), echo);
+        e.expect(n, got, Some("real-exit"));
+        for (t, answer) in [(A, true), (AAAA, true), (HTTPS, false), (TXT, false)] {
+            let n = e.probe(format!("{src}: DNS packet, type {t}, through the real Tor"), &[]);
+            let q = query(&format!("pub-{n}.example.net"), t);
+            let t0 = Instant::now();
+            let r = (0..4).find_map(|_| udp_probe(port, &[(public4(n).to_string(), 53, q.clone())]).pop().flatten());
+            eprintln!("{src} type {t}: rcode {:?}, {} ms", r.as_ref().map(|r| r[3] & 15), t0.elapsed().as_millis());
+            let ok = r.is_some_and(|r| !answer || has_answer(&r, n));
+            e.expect(n, ok.then(|| "answered".into()), Some("answered"));
+        }
+    }
+    // Tor gone: no answer, and nobody else is asked.
+    drop(_tor);
+    e.refused("tor", "warp", "the real Tor down");
+    e.verdict();
+}

@@ -97,17 +97,37 @@ flowchart LR
 | Exit | What it is | Login |
 | --- | --- | --- |
 | **Cloudflare WARP** | WireGuard to Cloudflare's network, with an anonymous device registration. Fast, and it hides traffic from your network and ISP. Sites see a Cloudflare address. | none |
-| **Tor** | Tor Expert Bundle. Its guard connection goes **through WARP**, so your ISP sees only Cloudflare and the guard never sees your home address. Hostnames are resolved by the Tor exit, so there is no DNS leak. | none |
+| **Tor** | Tor Expert Bundle. Its guard connection goes **through WARP**, so your ISP sees only Cloudflare and the guard never sees your home address. On the Tor profile and on `2082`, hostnames and the DNS packets a device sends itself are both resolved by a Tor exit. | none |
 | **Direct** | Your own connection, used as the test baseline. | none |
 
 ### Routing rules
 
-- **DNS.** Lookups for WARP and Direct traffic use DNS-over-HTTPS to `1.1.1.1`, sent through WARP. Tor traffic is never resolved locally.
-- **No way back home.** Remote clients cannot reach this PC or the home LAN. Private, loopback, link-local, CGNAT, "this network", multicast and IPv4-mapped IPv6 addresses are rejected, both as typed and after a hostname is resolved, so a public name that points at `127.0.0.1` does not get through.
-- **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first (over DoH through WARP), even while Tor is the default.
-- **UDP never uses Direct for remote devices.** sing-box picks a UDP association's route from its first packet, and later packets in the same association can name any address. Through Direct, a device could reach this PC or the LAN. Remote UDP therefore goes through WARP. On the *Default exit* profile it is sent to Tor while Tor is the default, so it fails, because Tor cannot carry UDP. The *Tor* profile refuses UDP outright.
-- **Local proxies never loop back.** The proxies on `127.0.0.1:2080-2083` refuse `localhost` and loopback destinations, both typed and resolved. Names are resolved over DoH through WARP and checked again; the Tor-only proxy passes names to Tor unresolved.
-- **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. A switch to a more private exit closes the connections still leaving through a less private one.
+- **DNS packets.** Many clients in VPN/TUN mode send DNS packets of their own through the tunnel instead of passing hostnames on. sing-box answers them itself, whichever resolver they were meant for, and the profile decides who is asked:
+
+  | Traffic | Who resolves the names |
+  | --- | --- |
+  | *Tor* profile, `2082` | A Tor exit, through Tor's own `DNSPort`. It knows A, AAAA and PTR records. HTTPS and SVCB questions get "no such record", which makes browsers and phones use the address; other types (TXT, MX, SRV) are answered "not implemented". |
+  | *WARP* profile, `2081`, `2083` | `1.1.1.1` over DNS-over-HTTPS, through WARP |
+  | *Default exit* profile, `2080` | `1.1.1.1` over DNS-over-HTTPS, through Tor while Tor is the default, else through WARP |
+
+  No resolver stands in for another: while Tor or WARP is down, the lookups that need it fail. `.onion` names are never sent to `1.1.1.1`. The one name looked up on the home network is the WARP endpoint's own.
+- **A device can still choose its own resolver.** DNS-over-HTTPS or DNS-over-TLS that a device does itself is ordinary traffic: it leaves by the device's exit, to the resolver the device picked.
+- **No way back home.** Remote clients cannot reach this PC or the home LAN by a private address. Private, loopback, link-local, CGNAT, "this network", multicast and IPv4-mapped IPv6 addresses are rejected, both as typed and after a hostname is resolved, so a public name that points at `127.0.0.1` does not get through. `localhost` is refused on every profile. On the *Tor* profile, a name that resolves to a private address is left to Tor, which refuses it. Connections that arrive from the WARP side, addressed to our own WARP address, are rejected too. Public addresses are not checked against the home's own: with Direct as the default exit, the *Default exit* profile can reach whatever the home's public IPv4 address, or a public IPv6 address in the LAN, exposes.
+- **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first and connects to the address, also while Tor is the default, so `.onion` sites work only on the *Tor* profile.
+- **UDP never uses Direct for remote devices.** sing-box picks a UDP association's route from its first packet, and later packets in the same association can name any address. Through Direct, a device could reach this PC or the LAN. Remote UDP therefore goes through WARP. On the *Default exit* profile it is sent to Tor while Tor is the default, so it fails, because Tor cannot carry UDP. The *Tor* profile refuses UDP outright, QUIC included; only DNS packets are answered.
+- **Local proxies never loop back.** The proxies on `127.0.0.1:2080-2083` refuse `localhost` and loopback destinations, both typed and resolved. Names are resolved and checked again; the Tor-only proxy passes names to Tor unresolved. For UDP only the first packet of an association is checked.
+- **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. `sing-box.json` is rewritten with every switch, so a sing-box that crashes comes back on the current exit. A switch to a more private exit closes the connections still leaving through a less private one.
+
+### What the leak test proves
+
+`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with connections open, crashes sing-box, and takes Tor and WARP down and up again.
+
+What it does not cover:
+
+- The devices. What an app sends outside its tunnel (split tunnelling, a DNS setting that bypasses the VPN, WebRTC outside TUN mode) never reaches this server.
+- The real exits. Tor and WARP are fakes there. The real `tor.exe` is only asked whether it accepts the generated `torrc`; the test that sends lookups through it (`the_real_tor_resolves_what_a_tor_device_asks`) needs a private Tor network ([`scripts/tor-lab.mjs`](scripts/tor-lab.mjs) runs one on loopback) and is skipped by default.
+- The Direct exit is replaced by a recorder, so its own sockets are not tested. The gateway, the Cloudflare tunnel and the panel's UUID swap are not in the path either.
+- Anonymity. Tor hides where traffic comes from, not what an app says about its user.
 
 ## Using it
 
@@ -151,7 +171,7 @@ A tunnel counts as proven once sing-box has answered `101 Switching Protocols` a
 ## Requirements
 
 - **Windows.** The server uses Windows job objects, hidden child processes and the system `curl.exe` for the exit tests.
-- **Rust** (stable, edition 2021) to build the main server. Its only dependencies are `ring`, `base64`, `serde` and `serde_json`.
+- **Rust** (stable, edition 2021) to build the main server. Its only dependencies are `ring`, `base64`, `serde` and `serde_json`; the leak test also uses `rustls` and `rcgen`.
 - **sing-box** and **Tor Expert Bundle** binaries in the `bin` folder (see [Binary integrity](#binary-integrity)). The versions in use are sing-box 1.14.8 (SHA-256 checked against the GitHub release) and Tor 0.4.9.17 from Tor Expert Bundle 16.0.3 (GPG signature checked against the Tor Browser signing key).
 - A **Cloudflare tunnel** and the **sphere-auth gateway** in front of it, for access from outside.
 
@@ -162,7 +182,8 @@ A tunnel counts as proven once sing-box has answered `101 Switching Protocols` a
 cargo build --release --manifest-path rust\Cargo.toml
 copy rust\target\release\sphere-vpn.exe dist\
 
-# Run the tests
+# Run the tests. The leak test runs the pinned binaries from SPHERE_VPN_BIN, or from the live
+# data folder's bin (only read and run), and fails if they are missing.
 cargo test --manifest-path rust\Cargo.toml
 
 # Run it in the foreground (normally the scheduled task starts it)
@@ -178,7 +199,7 @@ The original Node panel (`src/`) was removed on 2026-12-22, after two weeks of t
 A second copy can run next to the live panel without touching its files or processes:
 
 ```powershell
-$env:SPHERE_VPN_TEST_PORTS = "18850,18851,12080,12081,12082,12083,19052,19053,19095"
+$env:SPHERE_VPN_TEST_PORTS = "18850,18851,12080,12081,12082,12083,19052,19053,19095,19054"
 $env:SPHERE_VPN_DATA = "C:\temp\vpn-test"
 $env:SPHERE_VPN_BIN = "<live data folder>\bin"   # optional: only read and run
 dist\sphere-vpn.exe
@@ -195,7 +216,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | `SPHERE_VPN_DATA` | `%LOCALAPPDATA%\sphere-vpn` | Data folder: state, results, generated configs, logs. |
 | `SPHERE_VPN_BIN` | `<data>\bin` | Folder that holds `sing-box.exe` and `tor\tor.exe`. |
 | `SPHERE_VPN_ROOT` | the folder above the exe (`dist\..`) | Repository root, for `public\` and `bin.sha256`. |
-| `SPHERE_VPN_TEST_PORTS` | unset (live ports) | Nine ports for a test copy, in this order: ui, vless, local, warp, tor, direct, tor-socks, tor-control, api. |
+| `SPHERE_VPN_TEST_PORTS` | unset (live ports) | Ten ports for a test copy, in this order: ui, vless, local, warp, tor, direct, tor-socks, tor-control, api, tor-dns. |
 | `SPHERE_VPN_LOG_CAP` | `1048576` | Size in bytes at which `server.log` rotates. sing-box and Tor logs rotate at twice this. |
 | `SPHERE_AUTH_PUBLIC_KEY_FILE` | `%LOCALAPPDATA%\sphere-auth\signing.pub` | The gateway's Ed25519 public key (PEM). Re-read when the file changes. |
 | `SPHERE_OWNER_IDS` | unset | Owner GitHub user ids, separated by commas or spaces. Takes precedence over the gateway config. |
@@ -212,6 +233,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | 2082 | SOCKS5, Tor only | loopback |
 | 2083 | SOCKS5, Direct only (test baseline) | loopback |
 | 9052 / 9053 | Tor SOCKS / control port (cookie auth) | loopback |
+| 9054 (UDP) | Tor's `DNSPort`: DNS packets from the *Tor* profile and `2082` | loopback |
 | 9095 | sing-box Clash API (secret) | loopback |
 
 ### Data folder
@@ -223,11 +245,11 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | `results.json` | Last exit test results. |
 | `history.jsonl` | One line per exit test (time, exit, ok, ms, Mbps; no errors or addresses). Cut back to the newest 3,000 lines past 512 KB. |
 | `device-stats.json` | Per device id: last seen, tunnels opened, bytes up and down. Saved once a minute when changed. |
-| `sing-box.json`, `torrc` | Generated configs. |
+| `sing-box.json`, `torrc` | Generated configs. `sing-box.json` is rewritten when the default exit changes. |
 | `remote-test.json` | Config of the throwaway client used by the remote test. |
 | `server.log`, `sing-box.log`, `tor.log` | Logs (capped, see [Operations](#operations)). |
 | `children.pids` | PIDs and exe paths of sing-box, Tor and the test client, so the next start can end any that survived. |
-| `tor-data\`, `cache.db` | Tor's data directory and sing-box's cache file. |
+| `tor-data\` | Tor's data directory. |
 
 ## HTTP API
 
@@ -260,6 +282,8 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 | **Health** | `GET /healthz` needs no sign-in locally. |
 
 ## Operations
+
+**Deploying a change.** From the live checkout, `scripts\deploy.ps1 -Stage` runs all tests, the leak test included, and builds `dist\sphere-vpn.next.exe`; it changes nothing live. `scripts\deploy.ps1 -Go -Change <name>` swaps that exe in, restarts the task and waits for `/healthz`, and puts the old exe back if it does not become ok. `-Rollback -Change <name>` undoes it later.
 
 **Restarting.** Stop the process listening on `127.0.0.1:8850`; its sing-box and Tor are in the kill-on-close job and end with it. Wait for the task to finish, then start the task. `schtasks /End` alone leaves the panel running, and a `schtasks /Run` straight after a kill is dropped by `IgnoreNew`. A restart also restarts sing-box and Tor, so connected devices drop for a few seconds.
 
@@ -299,6 +323,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 │       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
 │       ├── devices.rs     Devices, subscriptions, tunnel UUID/path rewrite, path moves
 │       ├── history.rs     Test history (history.jsonl)
+│       ├── leak_test.rs   The leak test (test builds only)
 │       ├── tor.rs         Tor exit countries and bridges, control port
 │       ├── probe.rs       Exit tests through each exit's SOCKS port, remote-path test
 │       ├── auth.rs        Gateway assertion, guest refusal, hwk check, constant-time path compare
@@ -308,7 +333,9 @@ After a deliberate upgrade (verify the download's signature or published checksu
 │       └── util.rs        Logging with rotation, ids, small helpers
 ├── public/                Control page: index.html, app.js, style.css, icon, vendor/qrcode.js
 ├── scripts/
+│   ├── deploy.ps1         Tests, stages, swaps in and rolls back the panel's exe
 │   ├── install-task.ps1   Registers the SphereVPN scheduled task (-NoStart)
+│   ├── tor-lab.mjs        A private Tor network on loopback, for the optional real-Tor test
 │   └── make-icon.py       Builds public/icon.svg and assets/icon.svg
 ├── assets/icon.svg        Project icon
 ├── bin.sha256             Pinned hashes of the binaries that run
@@ -327,7 +354,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 | Every page request is 401 | No valid assertion: the gateway's public key file is missing, or the request did not come through the gateway with `Host: vpn.spherein.space`. |
 | 401 even when signed in | No owner ids could be read (logged once), or the session's `sub` is not on the list. |
 | 403 "Sign in with your security key." | The session was not made with a security key. Only `/api/state` works without one. |
-| A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly nine ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
+| A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly ten ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
 | Remote devices are slow | Remote speed is capped by the home upload. Compare the remote test with the local WARP test on the page. |
 
 ## License
