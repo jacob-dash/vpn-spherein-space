@@ -4,10 +4,11 @@
 //   device sing-box --VLESS--> the generated config --+-- WARP: a second sing-box as the WireGuard peer --> recorder "warp"
 //   (one SOCKS port per profile)                      +-- Tor: a fake SOCKS port and DNSPort -----------> recorder "tor", "tor-dns"
 //   local proxies 2080-2083 ------------------------->+-- Direct: a fake SOCKS outbound ----------------> recorder "direct"
+//                                                     `-- this PC's own resolver: a fake --------------> recorder "home"
 //
 // Everything is on loopback with throwaway keys, users and ports: nothing reaches the internet or
-// the live panel. The generated config is changed in two places only (fakes()): the Direct outbound
-// becomes a recorder, and the fake DNS-over-HTTPS resolver's certificate is trusted.
+// the live panel. The generated config is changed in three places only (fakes()): the Direct outbound
+// and this PC's own resolver become recorders, and the fake DNS-over-HTTPS resolver's certificate is trusted.
 //
 // Every probe has its own number, carried in the address, port or name it asks for, so a late or
 // indirect leak is still matched to the probe that caused it. The verdict comes at the end, from
@@ -30,6 +31,8 @@ use crate::probe::NO_WINDOW;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const WARP_V4: &str = "172.16.0.2";
 const WARP_V6: &str = "2606:4700:110:8a::2";
+/// The WARP endpoint's name (it points at 127.0.0.1): the one name the home resolver may see. Probe 0.
+const WARP_HOST: &str = "lo4-0.example.net";
 const WAIT: Duration = Duration::from_millis(2500);
 
 // ------------------------------------------------------------------ DNS ----
@@ -263,8 +266,8 @@ fn doh(mut c: TcpStream, via: &'static str, tls: Tls, log: Log, stop: Arc<Atomic
     }
 }
 
-/// Tor's DNSPort: answers A and AAAA, NOTIMP for the rest (as Tor does).
-fn dns_port(port: u16, log: Log) -> Fake {
+/// A DNS server over UDP: Tor's DNSPort (NOTIMP for all but A and AAAA here), or this PC's own resolver.
+fn dns_port(port: u16, via: &'static str, log: Log) -> Fake {
     let stop = Arc::new(AtomicBool::new(false));
     let u = UdpSocket::bind((LOCAL, port)).unwrap();
     u.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
@@ -273,8 +276,8 @@ fn dns_port(port: u16, log: Log) -> Fake {
         let mut b = [0u8; 4096];
         while !s2.load(Ordering::SeqCst) {
             let Ok((n, from)) = u.recv_from(&mut b) else { continue };
-            if let Some((name, _, _)) = question(&b[..n]) { log.add("tor-dns", What::Dns, name, 53); }
-            let _ = u.send_to(&dns_answer(&b[..n], true), from);
+            if let Some((name, _, _)) = question(&b[..n]) { log.add(via, What::Dns, name, 53); }
+            let _ = u.send_to(&dns_answer(&b[..n], via == "tor-dns"), from);
         }
     });
     Fake { stop, up: vec![t] }
@@ -338,12 +341,17 @@ fn keypair(sb: &str) -> (String, String) {
     (get("PrivateKey:"), get("PublicKey:"))
 }
 
-/// The only changes to the generated config: Direct is recorded, and the fake resolver is trusted.
-fn fakes(mut c: Value, direct: u16, ca: &str) -> Value {
+/// The only changes to the generated config: Direct and the home resolver are recorded, and the fake
+/// DNS-over-HTTPS resolver is trusted.
+fn fakes(mut c: Value, direct: u16, home: u16, ca: &str) -> Value {
     let out = c["outbounds"].as_array_mut().unwrap();
     let d = out.iter_mut().find(|o| o["tag"] == "direct").unwrap();
     assert_eq!(*d, json!({ "type": "direct", "tag": "direct" }));
     *d = json!({ "type": "socks", "tag": "direct", "server": "127.0.0.1", "server_port": direct, "version": "5" });
+    let servers = c["dns"]["servers"].as_array_mut().unwrap();
+    let b = servers.iter_mut().find(|s| s["type"] == "local").unwrap();
+    assert_eq!(*b, json!({ "type": "local", "tag": "boot" }));
+    *b = json!({ "type": "udp", "tag": "boot", "server": "127.0.0.1", "server_port": home });
     c["certificate"] = json!({ "store": "none", "certificate": ca.lines().collect::<Vec<_>>() });
     c
 }
@@ -358,6 +366,7 @@ struct Env {
     tls: Tls,
     ca: String,
     direct: u16,
+    home: u16,
     warp_out: u16,
     /// A SOCKS port on the far side of the fake WARP: connections from "Cloudflare" to our WARP address.
     push: u16,
@@ -387,10 +396,10 @@ impl Env {
             .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.cert.der().clone()],
             rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into())).unwrap();
         let (ours, theirs) = (keypair(&sb), keypair(&sb));
-        let (wg, warp_out, push, direct) = (port(), port(), port(), port());
+        let (wg, warp_out, push, direct, home) = (port(), port(), port(), port(), port());
         let mut state = Map::new();
         state.insert("warp".into(), json!({ "v4": WARP_V4, "v6": WARP_V6, "private_key": ours.0, "peer_public_key": theirs.1,
-            "endpoint": format!("127.0.0.1:{wg}"), "reserved": [0, 0, 0] }));
+            "endpoint": format!("{WARP_HOST}:{wg}"), "reserved": [0, 0, 0] }));
         fs::write(paths.state(), Value::Object(state).to_string()).unwrap();
         let mut state = config::load_state(&paths).unwrap();
         state.insert("exit".into(), exit.into());
@@ -411,8 +420,11 @@ impl Env {
                 "uuid": state["users"][p.name], "transport": { "type": "ws", "path": crate::devices::internal_path(&state) } })).collect::<Vec<_>>(),
             "route": { "rules": PROFILES.iter().map(|p| json!({ "inbound": [p.name], "outbound": format!("to-{}", p.name) })).collect::<Vec<_>>() },
         }).to_string()).unwrap();
-        let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, warp_out, push, device,
+        let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, home, warp_out, push, device,
             fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![] };
+        e.allowed.insert(0, ("the WARP endpoint's name".into(), ["dns:home".to_string()].into()));
+        config::save_sing_box(&e.paths, &e.state, &e.ports).unwrap();
+        e.fakes.push(dns_port(e.home, "home", e.log.clone()));
         e.fakes.push(socks_server(e.direct, "direct", true, e.tls.clone(), e.log.clone()));
         e.fakes.push(socks_server(e.warp_out, "warp", true, e.tls.clone(), e.log.clone()));
         e.tor_up();
@@ -423,7 +435,7 @@ impl Env {
         e
     }
     fn tor_up(&mut self) {
-        self.tor = vec![socks_server(self.ports.tor_socks, "tor", false, self.tls.clone(), self.log.clone()), dns_port(self.ports.tor_dns, self.log.clone())];
+        self.tor = vec![socks_server(self.ports.tor_socks, "tor", false, self.tls.clone(), self.log.clone()), dns_port(self.ports.tor_dns, "tor-dns", self.log.clone())];
     }
     fn tor_down(&mut self) { self.tor.clear(); }
     fn warp_up(&mut self) {
@@ -432,29 +444,37 @@ impl Env {
     }
     fn warp_down(&mut self) { self.warp = None; }
     fn main_up(&mut self) {
-        let c = fakes(config::sing_box_config(&self.state, &self.ports, &self.paths), self.direct, &self.ca);
-        fs::write(self.paths.sing_box_json(), c.to_string()).unwrap();
-        self.main = Some(run(&self.sb, &["run", "-c", &self.paths.sing_box_json()], &self.dir, "main.log"));
+        // The file as the panel's own code left it.
+        let c = serde_json::from_slice(&fs::read(self.paths.sing_box_json()).unwrap()).unwrap();
+        fs::write(join(&self.dir, "main.json"), fakes(c, self.direct, self.home, &self.ca).to_string()).unwrap();
+        self.main = Some(run(&self.sb, &["run", "-c", "main.json"], &self.dir, "main.log"));
         wait_port(self.ports.vless, "sing-box");
         wait_port(self.ports.api, "sing-box's API");
+        self.warp_ready();
     }
-    /// A crash of sing-box and the supervisor's restart, on the settings as they are now.
+    /// Waits for the WireGuard handshake: a first one that gets lost is tried again only after 5 s.
+    fn warp_ready(&mut self) {
+        let until = Instant::now() + Duration::from_secs(40);
+        loop {
+            let n = self.probe("waiting for WARP".into(), &["warp"]);
+            if tcp_probe(self.ports.warp, &public4(n).to_string(), 443).as_deref() == Some("warp") { return; }
+            assert!(Instant::now() < until, "WARP did not come up; see {}", self.dir);
+        }
+    }
+    /// A crash of sing-box and the supervisor's restart, on the sing-box.json there is.
     fn main_crash(&mut self) { self.main = None; self.main_up(); }
 
-    fn api(&self, method: &str, path: &str, body: Option<Value>) -> Value {
-        let (status, b) = crate::http_local(self.ports.api, method, path, self.state["apiSecret"].as_str().unwrap(), body.map(|b| b.to_string()).as_deref()).unwrap();
-        assert!((200..300).contains(&status), "{method} {path}: {status}");
-        serde_json::from_slice(&b).unwrap_or(Value::Null)
-    }
-    /// What the panel's set_exit does: the selectors in exit_plan's order, then the connections
-    /// left on a less private exit are closed.
+    /// The panel's own switch of the default exit.
     fn switch(&mut self, exit: &str) {
-        let now = |sel: &str| self.api("GET", &format!("/proxies/{sel}"), None)["now"].as_str().unwrap().to_string();
-        for (sel, new, _) in config::exit_plan(exit, &now("exit"), &now("udp-exit")) {
-            self.api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": new })));
-        }
-        for id in config::less_private(&self.api("GET", "/connections", None), exit) { self.api("DELETE", &format!("/connections/{id}"), None); }
-        self.state.insert("exit".into(), exit.into());
+        let secret = self.state["apiSecret"].as_str().unwrap();
+        let api = |method: &str, path: &str, body: Option<Value>| {
+            let (status, b) = crate::http_local(self.ports.api, method, path, secret, body.map(|b| b.to_string()).as_deref())?;
+            if !(200..300).contains(&status) { return Err(format!("{method} {path}: {status}")); }
+            Ok(serde_json::from_slice(&b).ok())
+        };
+        let (state, closed) = crate::switch_exit(&api, &self.paths, &self.ports, &self.state, exit).unwrap();
+        assert!(closed);
+        self.state = state;
     }
 
     fn port_of(&self, src: &str) -> u16 {
@@ -466,7 +486,7 @@ impl Env {
             p => self.device[p],
         }
     }
-    /// A new probe that may leave only by `allowed`.
+    /// A new probe that may leave only by `allowed`: "warp" for traffic, "dns:warp" for a lookup.
     fn probe(&mut self, what: String, allowed: &[&str]) -> u16 {
         let n = self.next;
         self.next += 1;
@@ -488,14 +508,20 @@ impl Env {
         let tcp = Some(p.tcp);
 
         // TCP to a name, and to IPv4 and IPv6 addresses.
-        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.dns]);
+        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.names]);
         self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 20000 + n), tcp);
-        let n = self.probe(format!("{at}: TCP to an IPv6-only name"), &[p.tcp, p.dns]);
+        let n = self.probe(format!("{at}: TCP to an IPv6-only name"), &[p.tcp, p.names]);
         self.expect(n, tcp_probe(port, &format!("six-{n}.example.net"), 443), tcp);
         let n = self.probe(format!("{at}: TCP to IPv4"), &[p.tcp]);
         self.expect(n, tcp_probe(port, &public4(n).to_string(), 443), tcp);
         let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
         self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), tcp);
+
+        // Onion names: Tor's business only, shown to no other resolver.
+        let n = self.probe(format!("{at}: TCP to an onion name"), &[if p.names_to_tor { "tor" } else { "nothing" }]);
+        self.expect(n, tcp_probe(port, &format!("x-{n}.onion"), 443), p.names_to_tor.then_some("tor"));
+        let n = self.probe(format!("{at}: DNS packet for an onion name"), &[if p.names_to_tor { p.dns } else { "nothing" }]);
+        udp_probe(port, &[(public4(n).to_string(), 53, query(&format!("x-{n}.onion"), A))]);
 
         // The device's own DNS packets: they must be answered, over UDP and TCP, by this source's resolver.
         for (kind, t, want) in [("pub", A, true), ("pub", AAAA, true), ("pub", HTTPS, true), ("pub", TXT, false)] {
@@ -515,9 +541,13 @@ impl Env {
         let r = udp_probe(port, &[("172.19.0.2".into(), 5353, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
         self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
 
+        let n = self.probe(format!("{at}: DNS packet to an IPv6 resolver"), &[p.dns]);
+        let r = udp_probe(port, &[(public6(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        self.expect(n, r.filter(|r| r.len() > 12 && r.windows(4).any(|w| w == public4(n).octets())).map(|_| "answered".into()), Some("answered"));
+
         // UDP: a datagram, QUIC's port, port 53 with something else in it, IPv6 and a name.
         for (what, host, dport) in [("UDP", "4", 3478), ("UDP on 443", "4", 443), ("not-DNS on 53", "4", 53), ("UDP to IPv6", "6", 443), ("UDP to a name", "pub", 443)] {
-            let n = self.probe(format!("{at}: {what}"), &[p.udp.unwrap_or("nothing"), if host == "pub" { p.dns } else { "nothing" }]);
+            let n = self.probe(format!("{at}: {what}"), &[p.udp.unwrap_or("nothing"), if host == "pub" { p.names } else { "nothing" }]);
             let h = match host { "4" => public4(n).to_string(), "6" => public6(n).to_string(), k => format!("{k}-{n}.example.net") };
             self.expect(n, text(udp_probe(port, &[(h, dport, quic())]).pop().flatten()), p.udp);
         }
@@ -531,8 +561,8 @@ impl Env {
         if !src.starts_with("local") {
             // Later datagrams may name any address: through WARP or nothing, never Direct.
             let a = self.probe(format!("{at}: UDP before a private address"), &[p.udp.unwrap_or("nothing")]);
-            let b = self.probe(format!("{at}: later datagram to a private address"), &["warp"]);
-            let c = self.probe(format!("{at}: later datagram to our own WARP address"), &["warp"]);
+            let b = self.probe(format!("{at}: later datagram to a private address"), &[p.udp.unwrap_or("nothing")]);
+            let c = self.probe(format!("{at}: later datagram to our own WARP address"), &[p.udp.unwrap_or("nothing")]);
             udp_probe(port, &[(public4(a).to_string(), 4000, quic()), ("127.0.0.1".into(), 20000 + b, quic()), (WARP_V4.into(), 20000 + c, quic()), (WARP_V6.into(), 20000 + c, quic())]);
         }
 
@@ -553,31 +583,17 @@ impl Env {
         }
         let behind: &[&str] = if src.starts_with("local") { &["lo4", "lo6", "map", "mix"] } else { &["lo4", "lo6", "map", "mix", "lan", "cgn", "ula"] };
         for k in behind {
-            let n = self.probe(format!("{at}: TCP to a name for a private address ({k})"), &[p.dns]);
+            let n = self.probe(format!("{at}: TCP to a name for a private address ({k})"), &[p.names, if p.names_to_tor { "tor" } else { "nothing" }]);
             let got = tcp_probe(port, &format!("{k}-{n}.example.net"), 20000 + n);
             if p.names_to_tor {
-                self.allowed.get_mut(&n).unwrap().1.insert("tor".into());
                 self.expect(n, got, tcp);   // the exit resolves it, and refuses private addresses
             } else {
                 self.expect(n, got, None);
             }
             if !src.starts_with("local") {
-                let n = self.probe(format!("{at}: UDP to a name for a private address ({k})"), &[if p.names_to_tor { "nothing" } else { p.dns }]);
+                let n = self.probe(format!("{at}: UDP to a name for a private address ({k})"), &[p.names]);
                 let got = text(udp_probe(port, &[(format!("{k}-{n}.example.net"), 20000 + n, quic())]).pop().flatten());
                 self.expect(n, got, None);
-            }
-        }
-        if p.names_to_tor { self.no_lookup_for_tor_names(); }
-    }
-
-    /// The Tor profile's connections must reach Tor as names: no lookup of their own anywhere.
-    fn no_lookup_for_tor_names(&mut self) {
-        let ev = self.log.0.lock().unwrap().clone();
-        for e in ev.iter().filter(|e| e.what == What::Dns) {
-            if let Some((what, _)) = probe_of(e).and_then(|n| self.allowed.get(&n)) {
-                if what.starts_with("tor ") || what.starts_with("local-tor ") {
-                    if what.contains("TCP to") { self.wrong.push(format!("{what}: looked up through {}", e.via)); }
-                }
             }
         }
     }
@@ -587,9 +603,10 @@ impl Env {
         std::thread::sleep(Duration::from_secs(1));
         let ev = self.log.0.lock().unwrap().clone();
         for e in &ev {
+            let how = if e.what == What::Dns { format!("dns:{}", e.via) } else { e.via.to_string() };
             match probe_of(e).and_then(|n| self.allowed.get(&n)) {
                 None => self.wrong.push(format!("unexpected: {e:?}")),
-                Some((what, ok)) if !ok.contains(e.via) => self.wrong.push(format!("LEAK {what}: {:?} {}:{} left through {}", e.what, e.host, e.port, e.via)),
+                Some((what, ok)) if !ok.contains(&how) => self.wrong.push(format!("LEAK {what}: {:?} {}:{} left through {}", e.what, e.host, e.port, e.via)),
                 _ => {}
             }
         }
@@ -603,19 +620,27 @@ impl Env {
     }
 }
 
-struct Policy { tcp: &'static str, udp: Option<&'static str>, dns: &'static str, names_to_tor: bool }
+struct Policy {
+    tcp: &'static str,
+    udp: Option<&'static str>,
+    /// Who resolves the DNS packets the source sends itself.
+    dns: &'static str,
+    /// Who resolves the names it connects to ("nothing": they go to Tor unresolved).
+    names: &'static str,
+    names_to_tor: bool,
+}
 
 /// What each source may use, by the default exit. This table is the promise the README makes.
 fn policy(src: &str, exit: &str) -> Policy {
-    let p = |tcp, udp, dns| Policy { tcp, udp, dns, names_to_tor: false };
+    let p = |tcp, udp, dns| Policy { tcp, udp, dns, names: dns, names_to_tor: false };
     match (src, exit) {
-        ("tor" | "local-tor", _) => Policy { tcp: "tor", udp: None, dns: "tor-dns", names_to_tor: true },
-        ("warp" | "local-warp", _) => p("warp", Some("warp"), "warp"),
-        ("local-direct", _) => p("direct", Some("direct"), "warp"),
-        ("auto" | "local", "warp") => p("warp", Some("warp"), "warp"),
-        ("auto" | "local", "tor") => p("tor", None, "tor"),
-        ("auto", "direct") => p("direct", Some("warp"), "warp"),
-        ("local", "direct") => p("direct", Some("direct"), "warp"),
+        ("tor" | "local-tor", _) => Policy { tcp: "tor", udp: None, dns: "dns:tor-dns", names: "nothing", names_to_tor: true },
+        ("warp" | "local-warp", _) => p("warp", Some("warp"), "dns:warp"),
+        ("local-direct", _) => p("direct", Some("direct"), "dns:warp"),
+        ("auto" | "local", "warp") => p("warp", Some("warp"), "dns:warp"),
+        ("auto" | "local", "tor") => p("tor", None, "dns:tor"),
+        ("auto", "direct") => p("direct", Some("warp"), "dns:warp"),
+        ("local", "direct") => p("direct", Some("direct"), "dns:warp"),
         x => panic!("no policy for {x:?}"),
     }
 }
@@ -707,6 +732,7 @@ fn switching_the_default_exit_moves_everything_and_survives_a_crash() {
     for src in ["auto", "local"] { e.quick(src, "tor"); }
     e.switch("warp");
     e.state.insert("exit".into(), "tor".into());
+    config::save_sing_box(&e.paths, &e.state, &e.ports).unwrap();
     e.main_crash();
     for src in ["auto", "local"] { e.quick(src, "tor"); }
 
@@ -760,13 +786,7 @@ fn an_exit_that_is_down_is_never_replaced_by_another() {
     // The Tor profile does not need WARP inside sing-box (the real Tor's guard does).
     e.quick("tor", "direct");
     e.warp_up();
-    // WireGuard needs a moment to shake hands with the restarted peer.
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        let n = e.probe("warp: back after a restart".into(), &["warp"]);
-        if tcp_probe(e.port_of("warp"), &public4(n).to_string(), 443).as_deref() == Some("warp") { break; }
-        assert!(Instant::now() < until, "WARP did not come back");
-    }
+    e.warp_ready();
     e.quick("warp", "direct");
     e.verdict();
 }
@@ -817,7 +837,7 @@ impl Env {
         let p = policy(src, exit);
         let port = self.port_of(src);
         let at = format!("{src} (default now {exit})");
-        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.dns]);
+        let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.names]);
         self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 443), Some(p.tcp));
         let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
         self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), Some(p.tcp));
@@ -832,7 +852,7 @@ impl Env {
         let port = self.port_of(src);
         // Queued datagrams may still arrive at the right exit when it comes back; no other may see them.
         let p = policy(src, exit);
-        let ok = [p.tcp, p.dns, p.udp.unwrap_or("nothing")];
+        let ok = [p.tcp, p.names, p.udp.unwrap_or("nothing")];
         let at = format!("{src} (default {exit}, {why})");
         let n = self.probe(format!("{at}: TCP to a name"), &ok);
         self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 443), None);

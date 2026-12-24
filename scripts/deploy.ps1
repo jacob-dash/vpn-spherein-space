@@ -4,7 +4,8 @@
 #                                 exe and leaves it as dist\sphere-vpn.next.exe. Touches nothing live.
 #   deploy.ps1 -Go -Change <name> swaps that exe in (the old one becomes
 #                                 dist\sphere-vpn.before-<name>.exe), restarts the task and waits for
-#                                 /healthz. If it is not ok in time, the old exe goes back.
+#                                 /healthz. If the new build is not ok in time, the old exe goes back.
+#                                 (/healthz needs WARP and Tor, so don't deploy during an outage.)
 #   deploy.ps1 -Rollback -Change <name>   puts dist\sphere-vpn.before-<name>.exe back.
 #
 # -Go and -Rollback restart sing-box and Tor: connected devices drop for a few seconds.
@@ -21,17 +22,27 @@ $manifest = Join-Path $root 'rust\Cargo.toml'
 function Get-Commit {
   $dirty = git -C $root status --porcelain
   if ($dirty) { throw "The checkout has uncommitted changes; commit or finish them first:`n$($dirty -join "`n")" }
-  return (git -C $root rev-parse HEAD)
+  $head = git -C $root rev-parse HEAD
+  if ($LASTEXITCODE -or -not $head) { throw 'git could not read the checkout.' }
+  return $head
 }
 function Get-Health {
   try { return Invoke-RestMethod 'http://127.0.0.1:8850/healthz' -TimeoutSec 5 } catch { return $null }
 }
-function Restart-Panel {
+# Restarts the task and waits for a healthy panel. -Commit: it must be that build. -Not: it must not be.
+function Restart-Panel([string]$Commit, [string]$Not) {
   powershell -NoProfile -ExecutionPolicy Bypass -File $RestartScript -Task SphereVPN -Port 8850 | Out-Host
+  # Without this, an old process that would not end answers /healthz and passes for the new one.
+  if ($LASTEXITCODE) { Write-Host "The restart failed (exit $LASTEXITCODE)."; return $false }
   $until = (Get-Date).AddSeconds($HealthTimeout)
-  do { Start-Sleep 3; $h = Get-Health } while (-not ($h -and $h.ok) -and (Get-Date) -lt $until)
+  do {
+    Start-Sleep 3
+    $h = Get-Health
+    $built = if ($h -and $h.build) { [string]$h.build.commit } else { '' }
+    $good = $h -and $h.ok -and (-not $Commit -or $built -eq $Commit) -and (-not $Not -or $built -ne $Not)
+  } while (-not $good -and (Get-Date) -lt $until)
   if ($h) { Write-Host ($h | ConvertTo-Json -Compress) } else { Write-Host 'no answer from /healthz' }
-  return [bool]($h -and $h.ok)
+  return [bool]$good
 }
 # A running exe can be renamed, not overwritten.
 function Switch-Exe([string]$new, [string]$keepAs) {
@@ -62,10 +73,10 @@ elseif ($Go) {
   if (Test-Path $before) { throw "$before exists already: choose another -Change." }
   Switch-Exe $next $before
   Remove-Item $stamp
-  if (Restart-Panel) { Write-Host "Live. Undo with: deploy.ps1 -Rollback -Change $Change"; exit 0 }
+  if (Restart-Panel -Commit $s.commit) { Write-Host "Live. Undo with: deploy.ps1 -Rollback -Change $Change"; exit 0 }
   Write-Host 'Not healthy in time: putting the old exe back.'
-  Switch-Exe $before (Join-Path $dist "sphere-vpn.failed-$Change.exe")
-  if (Restart-Panel) { Write-Host 'Rolled back; the old panel is healthy.' } else { Write-Host 'Rolled back, but the old panel is not healthy either: look at server.log.' }
+  Switch-Exe $before (Join-Path $dist "sphere-vpn.failed-$Change-$(Get-Date -Format yyyyMMdd-HHmmss).exe")
+  if (Restart-Panel -Not $s.commit) { Write-Host 'Rolled back; the old panel is healthy.' } else { Write-Host 'Rolled back, but the old panel is not healthy either: look at server.log.' }
   exit 1
 }
 else {
