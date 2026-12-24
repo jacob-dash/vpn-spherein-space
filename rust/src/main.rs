@@ -544,57 +544,73 @@ fn traffic() -> Value {
     Value::Object(t)
 }
 
+type Api<'a> = &'a dyn Fn(&str, &str, Option<Value>) -> Result<Option<Value>, String>;
+
 // Ends the connections that went out through the default-exit selectors on an exit less private
-// than `exit`, so switching to Tor doesn't leave open connections on WARP or Direct.
-fn close_less_private(exit: &str) {
-    let mut tries = 0;
-    let c = loop {
-        match api("GET", "/connections", None) {
-            Ok(Some(c)) => break c,
-            r if tries == 2 => {
-                log!("could not list the open connections ({}): some may still use a less private exit than {exit}", r.err().unwrap_or_default());
-                return;
-            }
-            _ => { tries += 1; std::thread::sleep(Duration::from_millis(500)); }
+// than `exit`, so switching to Tor doesn't leave open connections on WARP or Direct. False when
+// some may be left.
+fn close_less_private(api: Api, exit: &str) -> bool {
+    for wait in [500, 500, 0] {
+        if let Ok(Some(c)) = api("GET", "/connections", None) {
+            let ids = config::less_private(&c, exit);
+            let closed = ids.iter().filter(|id| api("DELETE", &format!("/connections/{id}"), None).is_ok()).count();
+            if closed > 0 { log!("closed {closed} connection(s) still on a less private exit than {exit}"); }
+            if closed == ids.len() { return true; }
         }
-    };
-    let closed = config::less_private(&c, exit).iter().filter(|id| api("DELETE", &format!("/connections/{id}"), None).is_ok()).count();
-    if closed > 0 { log!("closed {closed} connection(s) still on a less private exit than {exit}"); }
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+    false
 }
 
-// Switches the default exit. The two selectors change in the order exit_plan gives; if one
-// change fails, the ones already made are undone. Memory and state.json change only after
-// sing-box took the switch and the files are saved: sing-box.json too, so that a sing-box that
-// crashes and restarts comes back on this exit and not on the one the panel started with.
-fn set_exit(exit: &str) -> Result<(), String> {
-    let a = app();
-    let _one = lock(&a.mutate);
-    let saved = lock(&a.state).get("exit").and_then(Value::as_str).unwrap_or("warp").to_string();
+// Switches the default exit: the two selectors in the order exit_plan gives, sing-box.json (so that
+// a sing-box that crashes comes back on this exit) and state.json. If any step fails, the ones
+// already made are undone. sing-box.json goes first on the way to a more private exit and last
+// otherwise, so a crash in between never brings back the less private one. Returns the new state,
+// and whether every connection on a less private exit was closed.
+fn switch_exit(api: Api, paths: &Paths, ports: &Ports, state: &Map<String, Value>, exit: &str) -> Result<(Map<String, Value>, bool), String> {
+    let saved = state.get("exit").and_then(Value::as_str).unwrap_or("warp").to_string();
     let now = |sel: &str, fallback: &str| api("GET", &format!("/proxies/{sel}"), None).ok().flatten()
         .and_then(|v| v.get("now").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| fallback.to_string());
     let old_exit = now("exit", &saved);
     let old_udp = now("udp-exit", config::udp_exit(&saved));
     let plan = config::exit_plan(exit, &old_exit, &old_udp);
+    let more_private = config::privacy_rank(exit) > config::privacy_rank(&old_exit);
+    let mut st = state.clone();
+    st.insert("exit".into(), Value::from(exit));
     let undo = |done: &[(&str, String, String)]| {
         for (sel, _, old) in done.iter().rev() {
             if let Err(e) = api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": old }))) { log!("could not put {sel} back to {old}: {e}"); }
         }
+        if let Err(e) = config::save_sing_box(paths, state, ports) { log!("could not put sing-box.json back: {e}"); }
     };
+    let cannot_save = |e: std::io::Error| format!("cannot save the new exit: {e}");
+    if more_private { config::save_sing_box(paths, &st, ports).map_err(cannot_save)?; }
     for (i, (sel, new, _)) in plan.iter().enumerate() {
         if let Err(e) = api("PUT", &format!("/proxies/{sel}"), Some(json!({ "name": new }))) {
-            undo(&plan[..i]);
+            undo(&plan[..=i]);   // this one too: it may have taken effect before the error
             return Err(e);
         }
     }
-    let mut st = lock(&a.state).clone();
-    st.insert("exit".into(), Value::from(exit));
-    if let Err(e) = config::save_sing_box(&a.paths, &st, &a.ports).and_then(|_| config::save_state(&a.paths, &st)) {
+    let files = if more_private { Ok(()) } else { config::save_sing_box(paths, &st, ports) };
+    if let Err(e) = files.and_then(|_| config::save_state(paths, &st)) {
         undo(&plan);
-        if let Err(e) = config::save_sing_box(&a.paths, &lock(&a.state).clone(), &a.ports) { log!("could not put sing-box.json back: {e}"); }
-        return Err(format!("cannot save the new exit: {e}"));
+        return Err(cannot_save(e));
     }
+    let closed = !more_private || close_less_private(api, exit);
+    Ok((st, closed))
+}
+
+fn set_exit(exit: &str) -> Result<(), String> {
+    let a = app();
+    let _one = lock(&a.mutate);
+    let state = lock(&a.state).clone();
+    let (st, closed) = switch_exit(&api, &a.paths, &a.ports, &state, exit)?;
     *lock(&a.state) = st;
-    if config::privacy_rank(exit) > config::privacy_rank(&old_exit) { close_less_private(exit); }
+    if !closed {
+        // The devices' connections all end with their tunnels; they connect again on the new exit.
+        let n = close_tunnels(None);
+        log!("could not end every connection on a less private exit than {exit} one by one; closed all {n} tunnel(s). Programs on this PC may still have one open");
+    }
     Ok(())
 }
 
@@ -1890,6 +1906,61 @@ mod tests {
         assert_eq!(path_of(b"/a/%2e%2e/b").as_deref(), Some("/b"));
         assert_eq!(path_of(b"http://x/t/abc").as_deref(), Some("/t/abc"));
         assert_eq!(path_of(b"\\healthz").as_deref(), Some("/healthz"));
+    }
+
+    fn switch_paths(name: &str) -> Paths {
+        let d = std::env::temp_dir().join(format!("sphere-vpn-{name}-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new() }
+    }
+    fn exit_on_disk(paths: &Paths) -> String {
+        let c: Value = serde_json::from_slice(&fs::read(paths.sing_box_json()).unwrap()).unwrap();
+        c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "exit").unwrap()["default"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_crash_during_a_switch_never_brings_back_a_less_private_exit() {
+        let paths = switch_paths("switch-order");
+        for (from, to, during) in [("direct", "tor", "tor"), ("tor", "direct", "tor")] {
+            let mut state = Map::new();
+            state.insert("exit".into(), from.into());
+            config::save_sing_box(&paths, &state, &config::LIVE_PORTS).unwrap();
+            let api = |method: &str, p: &str, _: Option<Value>| {
+                if method == "PUT" { assert_eq!(exit_on_disk(&paths), during, "{from} -> {to}"); }
+                Ok(Some(match p { "/proxies/exit" => json!({ "now": from }), "/proxies/udp-exit" => json!({ "now": config::udp_exit(from) }), _ => json!({ "connections": [] }) }))
+            };
+            let (st, closed) = switch_exit(&api, &paths, &config::LIVE_PORTS, &state, to).unwrap();
+            assert_eq!((st["exit"].as_str(), exit_on_disk(&paths).as_str(), closed), (Some(to), to, true));
+        }
+        let _ = fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn a_failed_switch_puts_everything_back() {
+        let paths = switch_paths("switch-undo");
+        let mut state = Map::new();
+        state.insert("exit".into(), "warp".into());
+        config::save_sing_box(&paths, &state, &config::LIVE_PORTS).unwrap();
+        let puts = Mutex::new(Vec::new());
+        let api = |method: &str, p: &str, body: Option<Value>| {
+            if method == "GET" { return Ok(Some(json!({ "now": "warp" }))); }
+            let to = body.unwrap()["name"].as_str().unwrap().to_string();
+            lock(&puts).push(format!("{p} {to}"));
+            if p == "/proxies/exit" && to == "tor" { Err("no".into()) } else { Ok(None) }
+        };
+        assert!(switch_exit(&api, &paths, &config::LIVE_PORTS, &state, "tor").is_err());
+        assert_eq!(*lock(&puts), ["/proxies/udp-exit tor", "/proxies/exit tor", "/proxies/exit warp", "/proxies/udp-exit warp"]);
+        assert_eq!(exit_on_disk(&paths), "warp");
+        let _ = fs::remove_dir_all(&paths.data);
+    }
+
+    #[test]
+    fn connections_that_cannot_be_closed_are_reported() {
+        let one = json!({ "connections": [{ "id": "a1", "chains": ["warp", "exit"] }] });
+        assert!(!close_less_private(&|_, _, _| Err("down".into()), "tor"));
+        assert!(!close_less_private(&|m, _, _| if m == "GET" { Ok(Some(one.clone())) } else { Err("no".into()) }, "tor"));
+        assert!(close_less_private(&|_, _, _| Ok(Some(one.clone())), "tor"));
+        assert!(close_less_private(&|m, _, _| if m == "GET" { Ok(Some(one.clone())) } else { Err("no".into()) }, "warp"));
     }
 
     #[test]

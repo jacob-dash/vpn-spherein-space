@@ -102,15 +102,15 @@ flowchart LR
 
 ### Routing rules
 
-- **DNS packets.** Many clients in VPN/TUN mode send DNS packets of their own through the tunnel instead of passing hostnames on. sing-box answers them itself, whichever resolver they were meant for, and the profile decides who is asked:
+- **DNS packets.** Many clients in VPN/TUN mode send DNS packets of their own through the tunnel instead of passing hostnames on. sing-box recognises DNS packets by their content and answers them itself, whichever resolver they were meant for (`.local` lookups included). The profile decides who is asked:
 
   | Traffic | Who resolves the names |
   | --- | --- |
-  | *Tor* profile, `2082` | A Tor exit, through Tor's own `DNSPort`. It knows A, AAAA and PTR records. HTTPS and SVCB questions get "no such record", which makes browsers and phones use the address; other types (TXT, MX, SRV) are answered "not implemented". |
+  | *Tor* profile, `2082` | A Tor exit, through Tor's own `DNSPort`. It looks up addresses (A and AAAA). HTTPS and SVCB questions get "no such record", which makes browsers and phones use the address; other types (TXT, MX, SRV) are answered "not implemented". |
   | *WARP* profile, `2081`, `2083` | `1.1.1.1` over DNS-over-HTTPS, through WARP |
   | *Default exit* profile, `2080` | `1.1.1.1` over DNS-over-HTTPS, through Tor while Tor is the default, else through WARP |
 
-  No resolver stands in for another: while Tor or WARP is down, the lookups that need it fail. `.onion` names are never sent to `1.1.1.1`. The one name looked up on the home network is the WARP endpoint's own.
+  No resolver stands in for another: while Tor or WARP is down, the lookups that need it fail. `.onion` names are never sent to `1.1.1.1`. The one name looked up on the home network is the WARP endpoint's own. A DNS packet that follows other UDP in the same association is not picked out: it leaves by the UDP exit, to the resolver the device chose (the *Tor* profile refuses it).
 - **A device can still choose its own resolver.** DNS-over-HTTPS or DNS-over-TLS that a device does itself is ordinary traffic: it leaves by the device's exit, to the resolver the device picked.
 - **No way back home.** Remote clients cannot reach this PC or the home LAN by a private address. Private, loopback, link-local, CGNAT, "this network", multicast and IPv4-mapped IPv6 addresses are rejected, both as typed and after a hostname is resolved, so a public name that points at `127.0.0.1` does not get through. `localhost` is refused on every profile. On the *Tor* profile, a name that resolves to a private address is left to Tor, which refuses it. Connections that arrive from the WARP side, addressed to our own WARP address, are rejected too. Public addresses are not checked against the home's own: with Direct as the default exit, the *Default exit* profile can reach whatever the home's public IPv4 address, or a public IPv6 address in the LAN, exposes.
 - **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first and connects to the address, also while Tor is the default, so `.onion` sites work only on the *Tor* profile.
@@ -120,7 +120,7 @@ flowchart LR
 
 ### What the leak test proves
 
-`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with connections open, crashes sing-box, and takes Tor and WARP down and up again.
+`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits and of this PC's own resolver. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with the panel's own code while connections are open, crashes sing-box, and takes Tor and WARP down and up again.
 
 What it does not cover:
 
