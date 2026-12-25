@@ -12,6 +12,7 @@
 #![windows_subsystem = "windows"]
 
 mod auth;
+mod blocklist;
 mod config;
 mod devices;
 mod history;
@@ -229,6 +230,9 @@ struct App {
     selftest: Mutex<Option<[u8; 16]>>,   // the remote test's one-off UUID, while it runs
     stats: Mutex<Map<String, Value>>,    // per device: lastSeen, connects, up, down (device-stats.json)
     stats_dirty: AtomicBool,
+    blocked: Arc<AtomicU64>,             // how much the blocklist refused, in all (blocklist.json)
+    blocklist_error: Mutex<Option<String>>,
+    blocklist_files: Mutex<()>,          // one writer of the blocklist's files at a time
     mutate: Mutex<()>,   // one state-changing request at a time
     started: Instant,
     pinned: Vec<(String, String)>,   // file -> sha256, from bin.sha256
@@ -339,6 +343,12 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
     loop {
         // Tor launches the pluggable transports itself, so check them before Tor starts.
         util::cap_foreign_log(&log_file, 2 * util::log_cap(), false);
+        // A rule-set sing-box cannot read would keep it from starting at all.
+        if name == "sing-box" {
+            let st = lock(&a.state).clone();
+            let _one = lock(&a.blocklist_files);
+            if let Err(e) = blocklist::ensure(&a.paths, &st) { log!("could not check the blocklist files: {e}"); }
+        }
         let helpers_ok = name != "tor" || a.tor_helpers.iter().all(|f| verify_binary(&a.paths, &a.pinned, f).is_ok());
         let spawned = if helpers_ok { spawn_pinned(&exe, &args, &a.paths.data, true) } else { Err(SpawnError::Integrity(String::new())) };
         if let Err(SpawnError::Integrity(_)) = spawned {
@@ -791,6 +801,53 @@ fn new_tor_identity() -> Result<(), String> {
     tor::control(&a.paths, a.ports.tor_control, &["SIGNAL NEWNYM".to_string()])
 }
 
+// The blocklist: fetched once a day, and an hour after a failure (ten minutes while there is none at
+// all). The one in place stays until a new one has passed every check.
+fn blocklist_keeper() {
+    let a = app();
+    let mut failed_at: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(20));
+        let meta = blocklist::read_meta(&a.paths);
+        let have = truthy(meta.get("entries"));
+        let fetched = meta.get("fetched").and_then(Value::as_u64).unwrap_or(0);
+        let now = now_ms();
+        let pause = Duration::from_secs(if have { 3600 } else { 600 });
+        let due = !have || now >= fetched.saturating_add(blocklist::EVERY_MS) || fetched > now;
+        if !due || failed_at.map(|t| t.elapsed() < pause).unwrap_or(false) || !lock(&a.procs[0].info).running { continue; }
+        let r = blocklist::fetch(&a.paths, a.ports.warp).and_then(|names| {
+            let _one = lock(&a.blocklist_files);
+            blocklist::install(&a.paths, &names, now, &|args| blocklist::run_sing_box(&a.paths, &a.pinned, args)).map(|_| names.len())
+        });
+        failed_at = r.is_err().then(Instant::now);
+        match &r {
+            Ok(n) => log!("blocklist refreshed: {n} names"),
+            Err(e) => log!("could not refresh the blocklist ({}): {e}", if have { "the old one stays" } else { "nothing is blocked yet" }),
+        }
+        *lock(&a.blocklist_error) = r.err();
+    }
+}
+
+// The exceptions: saved, then written for the running sing-box, which takes them at once.
+fn set_allowed(list: Vec<String>) -> Result<(), Fail> {
+    let a = app();
+    change(|st| {
+        st.insert("adblockAllow".into(), Value::from(list));
+        let _one = lock(&a.blocklist_files);
+        blocklist::write_allowed(&a.paths, st).map_err(|e| Fail::Internal(format!("cannot write the exceptions: {e}")))
+    })
+}
+
+fn save_blocked() {
+    let a = app();
+    let n = a.blocked.load(Ordering::Relaxed);
+    let _one = lock(&a.blocklist_files);
+    let mut m = blocklist::read_meta(&a.paths);
+    if m.get("blocked").and_then(Value::as_u64).unwrap_or(0) == n { return; }
+    m.insert("blocked".into(), Value::from(n));
+    if let Err(e) = blocklist::write_meta(&a.paths, &m) { log!("could not save the blocked count: {e}"); }
+}
+
 // Once a minute: save the device counters if they changed, drop a previous tunnel path whose grace
 // ran out, and move the public path when a scheduled move is due. None of this restarts anything.
 fn housekeeping() {
@@ -798,6 +855,7 @@ fn housekeeping() {
     loop {
         std::thread::sleep(Duration::from_secs(60));
         if a.stats_dirty.swap(false, Ordering::SeqCst) { save_stats(); }
+        save_blocked();
         let now = now_ms();
         let st = lock(&a.state).clone();
         if devices::prev_expired(&st, now) {
@@ -1162,6 +1220,7 @@ fn device_list(state: &Map<String, Value>) -> Vec<Value> {
         let profile = d.get("profile").and_then(Value::as_str).unwrap_or("");
         json!({
             "id": id, "name": d.get("name"), "profile": profile, "label": devices::label_of(profile), "created": d.get("created"),
+            "adblock": if config::user_for(profile, true) == profile { Value::Null } else { Value::Bool(devices::blocks_ads(d)) },
             "lastSeen": if o > 0 { Value::from(now) } else { st.and_then(|s| s.get("lastSeen")).cloned().unwrap_or(Value::Null) },
             "connects": n("connects"), "up": n("up") + up, "down": n("down") + down, "open": o,
         })
@@ -1177,6 +1236,14 @@ fn settings(state: &Map<String, Value>) -> Value {
         "torCountries": t.countries,
         "bridges": t.bridges.len(),
     })
+}
+
+/// The blocklist and how much it refused: numbers only. The exceptions themselves come with the links.
+fn blocklist_state(state: &Map<String, Value>) -> Value {
+    let a = app();
+    let m = blocklist::read_meta(&a.paths);
+    json!({ "entries": m.get("entries"), "fetched": m.get("fetched"), "blocked": a.blocked.load(Ordering::Relaxed),
+        "exceptions": blocklist::allowed(state).len(), "failed": lock(&a.blocklist_error).is_some() })
 }
 
 // The status. It never carries the connection links: those come from /api/links, which only a
@@ -1220,6 +1287,7 @@ fn snapshot() -> Value {
         "devices": device_list(&state),
         "maxDevices": devices::MAX_DEVICES,
         "settings": settings(&state),
+        "blocklist": blocklist_state(&state),
         "linksId": devices::links_id(&state),
         "local": { "http": format!("127.0.0.1:{}", a.ports.local), "socks": format!("127.0.0.1:{}", a.ports.local),
             "warp": format!("127.0.0.1:{}", a.ports.warp), "tor": format!("127.0.0.1:{}", a.ports.tor) },
@@ -1233,7 +1301,7 @@ fn links() -> Value {
     let state = lock(&app().state).clone();
     let list: Vec<Value> = devices::list(&state).iter()
         .map(|d| json!({ "id": d.get("id"), "link": devices::link(&state, d), "sub": devices::sub_url(d) })).collect();
-    json!({ "devices": list, "bridges": tor::from_state(&state).bridges, "linksId": devices::links_id(&state) })
+    json!({ "devices": list, "bridges": tor::from_state(&state).bridges, "allow": blocklist::allowed(&state), "linksId": devices::links_id(&state) })
 }
 
 // GET /s/<token>: a device's subscription, which its VPN app fetches by itself (the gateway lets
@@ -1365,6 +1433,14 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
                     let was = device_name(&id);
                     answer(change(|s| Ok(devices::rename(s, &id, name)?)), || log!("{login} renamed device {was} to {}", device_name(&id)))
                 }
+                "adblock" => {
+                    let Some(on) = body.get("on").and_then(Value::as_bool) else { return Ok(error(400, "Bad request")) };
+                    // Its tunnels carry the old setting: it connects again by itself with the new one.
+                    answer(change(|s| Ok(devices::set_adblock(s, &id, on)?)), || {
+                        let n = close_tunnels(Some(&id));
+                        log!("{login} turned ad blocking {} for {} ({n} tunnel(s) closed)", if on { "on" } else { "off" }, device_name(&id));
+                    })
+                }
                 "renew" => answer(change(|s| Ok(devices::renew(s, &id)?)), || {
                     let n = close_tunnels(Some(&id));
                     log!("{login} gave device {} a new link ({n} tunnel(s) closed)", device_name(&id));
@@ -1387,6 +1463,13 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             // Counted from now, so turning it on never moves the path at once.
             answer(change(|s| { s.insert("pathRotation".into(), Value::from(r.as_str())); s.insert("pathRotatedAt".into(), Value::from(now_ms())); Ok(()) }),
                 || log!("{login} set the tunnel path to move: {r}"))
+        }
+        "/api/blocklist" => {
+            let Some(raw) = body.get("allow").and_then(Value::as_array) else { return Ok(error(400, "Bad request")) };
+            let raw: Vec<String> = raw.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            let list = match blocklist::clean_allowed(&raw) { Ok(l) => l, Err(e) => return Ok(error(400, e)) };
+            let n = list.len();
+            answer(set_allowed(list), || log!("{login} set {n} exception(s) to the blocklist"))
         }
         "/api/tor" => {
             let strings = |k: &str| body.get(k).and_then(Value::as_array)
@@ -1791,7 +1874,7 @@ fn remove_remote_test_leftovers(paths: &Paths) {
 }
 
 fn main() {
-    let (ports, test) = match Ports::load() {
+    let (mut ports, test) = match Ports::load() {
         Ok(x) => x,
         Err(e) => { util::init_log(join(&Paths::live_data(), "server.log")); log!("test copy refused: {e}"); std::process::exit(2); }
     };
@@ -1829,6 +1912,11 @@ fn main() {
             Err(e) => { log!("WARP registration failed: {e}; exiting"); std::process::exit(1); }
         }
     }
+    let so_far = blocklist::read_meta(&paths).get("blocked").and_then(Value::as_u64).unwrap_or(0);
+    let blocked = match blocklist::Counter::start(so_far) {
+        Ok(c) => { ports.blocked = c.port; c.blocked }
+        Err(e) => { log!("cannot start the counter for blocked names: {e}; exiting"); std::process::exit(1); }
+    };
     let written = config::save_state(&paths, &state)
         .and_then(|_| config::save_sing_box(&paths, &state, &ports))
         .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.torrc()), config::torrc(&state, &ports, &paths).as_bytes()));
@@ -1859,12 +1947,13 @@ fn main() {
         procs: [Proc::new("sing-box"), Proc::new("tor")],
         tor_progress: AtomicU32::new(0), testing: AtomicBool::new(false), tunnels: Mutex::new(Tunnels::default()), mutate: Mutex::new(()),
         live: Mutex::new(HashMap::new()), next_tunnel: AtomicU64::new(1), selftest: Mutex::new(None),
-        stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false),
+        stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false), blocked, blocklist_error: Mutex::new(None), blocklist_files: Mutex::new(()),
         started: Instant::now(), pinned, tor_helpers, job,
     });
     let started = spawn_thread("supervise-sing-box", 256 * 1024, move || supervise(0, sb_exe, sb_args, sb_log))
         && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
         && spawn_thread("scheduler", 256 * 1024, scheduler)
+        && spawn_thread("blocklist", 256 * 1024, blocklist_keeper)
         && spawn_thread("housekeeping", 128 * 1024, housekeeping);
     if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
     log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });

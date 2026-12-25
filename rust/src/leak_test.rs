@@ -20,13 +20,14 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::config::{self, join, Paths, Ports, PROFILES};
+use crate::blocklist;
+use crate::config::{self, internal_users, join, Paths, Ports};
 use crate::probe::NO_WINDOW;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -382,6 +383,8 @@ struct Env {
     wrong: Vec<String>,
     /// When each probe was sent, for the record a failed run leaves behind (events.txt).
     sent: Vec<(u16, Instant)>,
+    /// What the blocklist refused, as the panel counts it.
+    blocked: Arc<AtomicU64>,
 }
 
 impl Env {
@@ -391,8 +394,10 @@ impl Env {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let dir = d.to_string_lossy().into_owned();
-        let ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port() };
+        let mut ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port(), blocked: 0 };
         let paths = Paths { data: dir.clone(), bin: bin(), root: String::new() };
+        let counter = blocklist::Counter::start(0).unwrap();
+        ports.blocked = counter.port;
         let cert = rcgen::generate_simple_self_signed(vec!["1.1.1.1".to_string()]).unwrap();
         #[allow(deprecated)]   // "no post-quantum algorithms": fine for a fake on loopback
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -415,16 +420,17 @@ impl Env {
             "outbounds": [{ "type": "socks", "tag": "out", "server": "127.0.0.1", "server_port": warp_out, "version": "5" }],
             "route": { "rules": [{ "inbound": ["push"], "outbound": "wg" }], "final": "out" },
         }).to_string()).unwrap();
-        let device: HashMap<&'static str, u16> = PROFILES.iter().map(|p| (p.name, port())).collect();
+        let device: HashMap<&'static str, u16> = internal_users().map(|u| (u, port())).collect();
         fs::write(join(&dir, "device.json"), json!({
             "log": { "level": "warn" },
-            "inbounds": PROFILES.iter().map(|p| json!({ "type": "socks", "tag": p.name, "listen": "127.0.0.1", "listen_port": device[p.name] })).collect::<Vec<_>>(),
-            "outbounds": PROFILES.iter().map(|p| json!({ "type": "vless", "tag": format!("to-{}", p.name), "server": "127.0.0.1", "server_port": ports.vless,
-                "uuid": state["users"][p.name], "transport": { "type": "ws", "path": crate::devices::internal_path(&state) } })).collect::<Vec<_>>(),
-            "route": { "rules": PROFILES.iter().map(|p| json!({ "inbound": [p.name], "outbound": format!("to-{}", p.name) })).collect::<Vec<_>>() },
+            "inbounds": internal_users().map(|u| json!({ "type": "socks", "tag": u, "listen": "127.0.0.1", "listen_port": device[u] })).collect::<Vec<_>>(),
+            "outbounds": internal_users().map(|u| json!({ "type": "vless", "tag": format!("to-{u}"), "server": "127.0.0.1", "server_port": ports.vless,
+                "uuid": state["users"][u], "transport": { "type": "ws", "path": crate::devices::internal_path(&state) } })).collect::<Vec<_>>(),
+            "route": { "rules": internal_users().map(|u| json!({ "inbound": [u], "outbound": format!("to-{u}") })).collect::<Vec<_>>() },
         }).to_string()).unwrap();
         let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, home, warp_out, push, device,
-            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![], sent: vec![] };
+            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![], sent: vec![], blocked: counter.blocked };
+        assert!(!blocklist::ensure(&e.paths, &e.state).unwrap());   // no list yet, as on a first start
         e.allowed.insert(0, ("the WARP endpoint's name".into(), ["dns:home".to_string()].into()));
         config::save_sing_box(&e.paths, &e.state, &e.ports).unwrap();
         e.fakes.push(dns_port(e.home, "home", e.log.clone()));
@@ -434,7 +440,7 @@ impl Env {
         e.warp_up();
         e.main_up();
         e._device = Some(run(&e.sb, &["run", "-c", "device.json"], &e.dir, "device.log"));
-        for p in PROFILES.iter() { wait_port(e.device[p.name], "the device"); }
+        for u in internal_users() { wait_port(e.device[u], "the device"); }
         e
     }
     fn tor_up(&mut self) {
@@ -653,6 +659,8 @@ fn policy(src: &str, exit: &str) -> Policy {
     let p = |tcp, udp, dns| Policy { tcp, udp, dns, names: dns, names_to_tor: false };
     match (src, exit) {
         ("tor" | "local-tor", _) => Policy { tcp: "tor", udp: None, dns: "dns:tor-dns", names: "nothing", names_to_tor: true },
+        ("auto-noads", _) => policy("auto", exit),
+        ("warp-noads", _) => policy("warp", exit),
         ("warp" | "local-warp", _) => p("warp", Some("warp"), "dns:warp"),
         ("local-direct", _) => p("direct", Some("direct"), "dns:warp"),
         ("auto" | "local", "warp") => p("warp", Some("warp"), "dns:warp"),
@@ -663,7 +671,7 @@ fn policy(src: &str, exit: &str) -> Policy {
     }
 }
 
-const SOURCES: [&str; 7] = ["auto", "warp", "tor", "local", "local-warp", "local-tor", "local-direct"];
+const SOURCES: [&str; 9] = ["auto", "auto-noads", "warp", "warp-noads", "tor", "local", "local-warp", "local-tor", "local-direct"];
 
 // ---------------------------------------------------------------- client ----
 /// Looks like nothing sing-box's sniffer knows.
@@ -810,7 +818,7 @@ fn switching_the_default_exit_moves_everything_and_survives_a_crash() {
     let mut e = Env::new("switch", "direct");
     for exit in ["direct", "tor", "warp", "tor", "direct", "tor"] {
         e.switch(exit);
-        for src in ["auto", "local"] { e.quick(src, exit); }
+        for src in ["auto", "auto-noads", "local"] { e.quick(src, exit); }
     }
     // A restarted sing-box starts on the exit in its config, whatever the last run was on.
     e.main_crash();
@@ -851,7 +859,7 @@ fn an_exit_that_is_down_is_never_replaced_by_another() {
     e.tor_down();
     for exit in ["tor", "warp"] {
         e.switch(exit);
-        for src in ["tor", "local-tor", "auto", "local"] {
+        for src in ["tor", "local-tor", "auto", "auto-noads", "local"] {
             if policy(src, exit).tcp == "tor" { e.refused(src, exit, "Tor down"); }
         }
     }
@@ -863,6 +871,7 @@ fn an_exit_that_is_down_is_never_replaced_by_another() {
     for exit in ["warp", "direct"] {
         e.switch(exit);
         e.refused("warp", exit, "WARP down");
+        e.refused("warp-noads", exit, "WARP down");
         e.refused("local-warp", exit, "WARP down");
         if exit == "warp" { e.refused("auto", exit, "WARP down"); }
         // Direct works by address, but has no resolver: names fail instead of asking the home network.
@@ -874,6 +883,49 @@ fn an_exit_that_is_down_is_never_replaced_by_another() {
     e.warp_ready();
     e.quick("warp", "direct");
     e.verdict();
+}
+
+/// Blocking: names on the list get nowhere for a device with the switch on, and are ordinary names for
+/// everybody else. The list and the exceptions change while sing-box runs, and a bad list changes nothing.
+#[test]
+fn ads_are_refused_only_for_the_devices_that_asked() {
+    std::thread::scope(|s| {
+        for exit in config::EXITS {
+            s.spawn(move || {
+                let mut e = Env::new(&format!("ads-{exit}"), exit);
+                for src in ["auto-noads", "warp-noads"] { e.ad(src, exit, "ads.example.net", false); }   // no list yet
+                e.list(&["ads.example.net"]);
+                for src in SOURCES { e.ad(src, exit, "ads.example.net", src.ends_with("-noads")); }
+                for src in ["auto-noads", "warp-noads"] {
+                    e.ad(src, exit, "notads.example.net", false);   // ends the same way, but is another name
+                    e.quick(src, exit);
+                }
+                e.allow(&["ok.ads.example.net"]);
+                e.ad("auto-noads", exit, "ok.ads.example.net", false);
+                e.ad("auto-noads", exit, "ads.example.net", true);
+                e.allow(&[]);
+                e.ad("auto-noads", exit, "ok.ads.example.net", true);
+                // A file that is no list is not taken, and the next start does not trust it.
+                fs::write(blocklist::list_file(&e.paths), b"broken").unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+                e.ad("warp-noads", exit, "ads.example.net", true);
+                assert!(!blocklist::ensure(&e.paths, &e.state).unwrap());
+                e.main_crash();
+                e.ad("warp-noads", exit, "ads.example.net", false);
+                e.list(&["other.example.net"]);
+                e.ad("auto-noads", exit, "ads.example.net", false);
+                e.ad("auto-noads", exit, "other.example.net", true);
+                e.main_crash();
+                assert!(blocklist::ensure(&e.paths, &e.state).unwrap());
+                e.ad("auto-noads", exit, "other.example.net", true);
+                // The log keeps no name that was refused.
+                let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap_or_default();
+                let named: Vec<&str> = log.lines().filter(|l| l.contains("ads.example.net") || l.contains("other.example.net")).collect();
+                assert!(named.is_empty(), "sing-box.log names what was refused: {named:?}");
+                e.verdict();
+            });
+        }
+    });
 }
 
 /// Traffic that arrives from WARP itself (addressed to our WARP address) reaches nothing here,
@@ -982,6 +1034,51 @@ impl Env {
         let n = self.probe(format!("{at}: UDP"), &["nothing"]);
         let got = text(udp_ask(port, (public4(n).to_string(), 443, quic()), 1));
         self.expect(n, got, None);
+    }
+
+    /// Puts a list in place the way the panel does, and gives the running sing-box time to take it.
+    fn list(&mut self, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let root = env!("CARGO_MANIFEST_DIR").replace('/', "\\");
+        let from = Paths { data: String::new(), bin: bin(), root: root.trim_end_matches("\\rust").to_string() };
+        blocklist::install(&self.paths, &names, 1, &|args| blocklist::run_sing_box(&from, &crate::read_manifest(&from), args)).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    fn allow(&mut self, names: &[&str]) {
+        self.state.insert("adblockAllow".into(), json!(names));
+        blocklist::write_allowed(&self.paths, &self.state).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    /// Names under `zone` from one source, by every way a device can ask for one: `blocked`, or as any other name.
+    fn ad(&mut self, src: &'static str, exit: &str, zone: &str, blocked: bool) {
+        let p = policy(src, exit);
+        let port = self.port_of(src);
+        let at = format!("{src} (default {exit}), {} name in {zone}", if blocked { "a blocked" } else { "an open" });
+        let (tcp, udp) = if blocked { (None, None) } else { (Some(p.tcp), p.udp) };
+        let ok = if blocked { ["nothing"; 3] } else { [p.tcp, p.names, p.udp.unwrap_or("nothing")] };
+        let before = self.blocked.load(Ordering::SeqCst);
+
+        let n = self.probe(format!("{at}: TCP"), &ok);
+        self.expect(n, tcp_probe(port, &format!("pub-{n}.{zone}"), 443), tcp);
+        // By address, as a phone in VPN mode connects: the name is only in the request.
+        let n = self.probe(format!("{at}: TCP to an address"), &ok);
+        let got = text(tcp_exchange(port, &public4(n).to_string(), 80, format!("GET / HTTP/1.1\r\nHost: PUB-{n}.{zone}\r\n\r\n").as_bytes()));
+        self.expect(n, got, tcp);
+        let n = self.probe(format!("{at}: UDP"), &ok);
+        self.expect(n, text(udp_ask(port, (format!("pub-{n}.{zone}"), 443, quic()), if blocked { 1 } else { p.tries() })), udp);
+        let mut lookups = Vec::new();
+        for t in [A, AAAA, HTTPS] {
+            let n = self.probe(format!("{at}: DNS packet, type {t}"), &[if blocked { "nothing" } else { p.dns }]);
+            let r = udp_ask(port, (public4(n).to_string(), 53, query(&format!("pub-{n}.{zone}"), t)), TRIES);
+            lookups.push(r.is_some());
+            let nx = r.as_ref().map(|r| r[3] & 15 == 3);
+            self.expect(n, nx.map(|x| if x { "no such name" } else { "answered" }.to_string()), Some(if blocked { "no such name" } else { "answered" }));
+        }
+        // Two connections and the A lookup, sent again only if its answer got lost.
+        let counted = self.blocked.load(Ordering::SeqCst) - before;
+        let right = if blocked { (3..3 + TRIES as u64).contains(&counted) } else { counted == 0 };
+        if !right { self.wrong.push(format!("{at}: counted {counted}")); }
     }
 
     /// The short sweep: one name, one address, one lookup, one datagram.

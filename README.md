@@ -50,6 +50,7 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 - Per device: when it was last connected, how many tunnels it opened, and bytes up and down.
 - **Replace all links** (after a leak) issues new UUIDs, subscription addresses and tunnel address in one step.
 - The tunnel address can move by itself every day or week. The old one keeps working until the next move, so devices on a subscription follow it.
+- **Ads and trackers** can be blocked per device, with the shield in its row (not for *Tor* devices). The names are refused on this server, so a phone needs no extra app. See [Ad blocking](#ad-blocking).
 - None of these changes restarts sing-box or Tor: connected devices stay connected.
 
 **On the PC itself**
@@ -90,7 +91,7 @@ flowchart LR
 
 1. A device opens a TLS WebSocket to `vpn.spherein.space:443`. Cloudflare passes it through the tunnel to the gateway.
 2. The gateway lets the secret WebSocket path through without a sign-in. It reads that path from `gateway-open.json`, which the panel writes (the gateway's `openFile` setting), so the path never sits in a repository. Every other path needs an owner session, and the gateway adds a signed `X-Sphere-Auth` assertion.
-3. The panel compares the path in constant time, reads the device's VLESS UUID (from the WebSocket early data in `Sec-WebSocket-Protocol`, or else from the first WebSocket frame) and checks it against the device list. A known device's UUID is replaced by its profile's internal UUID, and the public path by the internal one, before the connection is piped to sing-box's VLESS inbound. The early-data value sing-box echoes is put back to the one the device sent. Unknown UUIDs, including the internal ones, never reach sing-box. sing-box knows only the three internal UUIDs and the internal path, which is why devices and the public path change without a restart.
+3. The panel compares the path in constant time, reads the device's VLESS UUID (from the WebSocket early data in `Sec-WebSocket-Protocol`, or else from the first WebSocket frame) and checks it against the device list. A known device's UUID is replaced by its profile's internal UUID, and the public path by the internal one, before the connection is piped to sing-box's VLESS inbound. The early-data value sing-box echoes is put back to the one the device sent. Unknown UUIDs, including the internal ones, never reach sing-box. sing-box knows only the five internal UUIDs (one per profile, and one more each for *Default exit* and *WARP* with ads blocked) and the internal path, which is why devices and the public path change without a restart.
 4. sing-box routes by profile and default exit. Tor's SOCKS port is one of sing-box's outbounds, and Tor reaches its guard through sing-box's WARP-only SOCKS port.
 
 ## Exits
@@ -120,9 +121,20 @@ flowchart LR
 - **Tasks have one exit and no way round it.** The task port `2084` is for programs that must never leave another way. A task signs in with its name and password and leaves by the exit written next to its name (`TASKS` in `rust/src/config.rs`; so far `subdomainfinder` by WARP), whatever the default exit is. If that exit is down, the connection fails. TCP only. Private, loopback and other non-public addresses are refused, typed or behind a name; names are resolved by `1.1.1.1` over DNS-over-HTTPS through WARP. Without the right name and password nothing gets through. sing-box says `200` to a `CONNECT` before it has reached the other side, so a refusal shows as a closed connection.
 - **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. `sing-box.json` is rewritten with every switch, so a sing-box that crashes comes back on the current exit. A switch to a more private exit closes the connections still leaving through a less private one.
 
+### Ad blocking
+
+A device with the switch on gets another internal UUID for the same profile. It leaves by the same exit, with a list of names in front:
+
+- **What is refused.** A name on the list and everything under it, less the exceptions. DNS packets for it get "no such name"; connections to it are ended, whether the device asked by name or by address (sing-box reads the name in the request, TLS or QUIC hello). A connection by address whose name is hidden (Encrypted Client Hello) and whose lookup went to the device's own encrypted resolver is not seen. Ads that come from the same names as the content, as in YouTube, stay.
+- **Never touched:** *Tor* devices, the proxies on this PC and the tasks.
+- **The list** is [HaGeZi's Multi LIGHT](https://github.com/hagezi/dns-blocklists) (GPL-3.0, about 104,000 names), the variant made to break nothing. The panel downloads it for its own use and it is not part of this repository. It is fetched through WARP once a day, refused if it is cut short, implausibly small or large, or not a list of names, compiled by the pinned sing-box, and test-loaded before it replaces the old one. After a failure the old list stays and the download is tried again an hour later.
+- **Exceptions** are under **Settings**, one site per line, each with everything under it. `spherein.space` is never blocked.
+- **No restart.** sing-box watches both files and takes a new list or exception while it runs. Turning the switch closes that device's tunnels, so it connects again with the new setting; its apps may remember a refused name for a little longer.
+- **Only a number is kept.** Refused lookups (type A) and TCP connections go to a counter in the panel, which reads no name. The page shows the total.
+
 ### What the leak test proves
 
-`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits and of this PC's own resolver. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with the panel's own code while connections are open, crashes sing-box, and takes Tor and WARP down and up again.
+`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits and of this PC's own resolver. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with the panel's own code while connections are open, crashes sing-box, and takes Tor and WARP down and up again. Devices with ads blocked go through all of it too, and a test of their own checks that listed names get nowhere for them, and stay ordinary names for everyone else, while the list and the exceptions change.
 
 What it does not cover:
 
@@ -243,11 +255,13 @@ Everything is set by environment variables. Nothing secret is read from the repo
 
 | File | Contents |
 | --- | --- |
-| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit, one password per task (`tasks`; remove one and restart the panel to get a new one). **Private.** |
+| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit, the ad blocker's exceptions (`adblockAllow`), one password per task (`tasks`; remove one and restart the panel to get a new one). **Private.** |
 | `gateway-open.json` | `{"open": [...]}` for the gateway's `openFile`: the tunnel path, the previous one during its grace period, and each device's `/s/<secret>`. Rewritten on every save. |
 | `results.json` | Last exit test results. |
 | `history.jsonl` | One line per exit test (time, exit, ok, ms, Mbps; no errors or addresses). Cut back to the newest 3,000 lines past 512 KB. |
 | `device-stats.json` | Per device id: last seen, tunnels opened, bytes up and down. Saved once a minute when changed. |
+| `ads.srs`, `ads-allow.json` | The compiled blocklist and its exceptions, as sing-box reads them. A list that is missing or not the one the panel wrote is replaced by an empty one before sing-box starts, and downloaded again. |
+| `blocklist.json` | The list's hash, number of names and age, and how much was refused in all. |
 | `sing-box.json`, `torrc` | Generated configs. `sing-box.json` is rewritten when the default exit changes. |
 | `remote-test.json` | Config of the throwaway client used by the remote test. |
 | `server.log`, `sing-box.log`, `tor.log` | Logs (capped, see [Operations](#operations)). |
@@ -263,15 +277,16 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 | `GET` | `/healthz` | none | `{"ok", "reason", "singbox", "tor", "torBootstrap", "warp", "remote", "failing"}`. `ok` is false while sing-box or Tor is down, Tor has not bootstrapped, or the last WARP test failed; `reason` says which in one line; `failing` names the exits whose last test failed. |
 | `GET` | `/api/state` | any owner session | Status: default exit, health, processes, test results, traffic, profiles, devices (name, profile, use; no links), settings, `linksId`. |
 | `GET` | `/api/history` | any owner session | The last 7 days of tests per exit: `[time ms, ok, ms, Mbps]`. |
-| `GET` | `/api/links` | owner + `hwk` | Each device's `vless://` link and subscription address, the bridge lines, and `linksId`. |
+| `GET` | `/api/links` | owner + `hwk` | Each device's `vless://` link and subscription address, the bridge lines, the ad blocker's exceptions, and `linksId`. |
 | `GET` | `/s/<secret>` | the secret | A device's subscription: its link, base64 encoded, with `profile-update-interval: 6`. |
 | `GET` | `/`, `/app.js`, `/style.css`, `/icon.svg`, `/qrcode.js` | owner + `hwk` | The control page. Served with an ETag and `Cache-Control: private, no-cache`. |
 | `POST` | `/api/exit` | owner + `hwk` | `{"exit": "warp" \| "tor" \| "direct"}` sets the default exit. |
 | `POST` | `/api/test` | owner + `hwk` | `{"exit": "all" \| "remote" \| "warp" \| "tor" \| "direct"}` starts tests (202). |
 | `POST` | `/api/tor/newnym` | owner + `hwk` | Asks Tor for new circuits (503 until Tor has bootstrapped). |
 | `POST` | `/api/rotate` | owner + `hwk` | `{"scope": "all"}` (default): new UUIDs and subscription addresses for every device and a new tunnel address, closing every tunnel. `{"scope": "path"}`: a new tunnel address; the old one works for a day. |
-| `POST` | `/api/devices` | owner + `hwk` | `{"action": "add", "name", "profile"}`, `{"action": "rename", "id", "name"}`, `{"action": "renew", "id"}` (new UUID and subscription address) or `{"action": "remove", "id"}`. Renew and remove close the device's tunnels. |
+| `POST` | `/api/devices` | owner + `hwk` | `{"action": "add", "name", "profile"}`, `{"action": "rename", "id", "name"}`, `{"action": "renew", "id"}` (new UUID and subscription address), `{"action": "adblock", "id", "on": true \| false}` or `{"action": "remove", "id"}`. Renew, adblock and remove close the device's tunnels. |
 | `POST` | `/api/settings` | owner + `hwk` | `{"pathRotation": "off" \| "daily" \| "weekly"}`, counted from now. |
+| `POST` | `/api/blocklist` | owner + `hwk` | `{"allow": ["example.com", ...]}` sets the exceptions (up to 200). |
 | `POST` | `/api/tor` | owner + `hwk` | `{"countries": ["de", ...], "bridges": ["obfs4 ...", ...]}`; empty lists clear them. Refused if Tor refuses them. |
 | `GET` (Upgrade) | `/t/<secret>` | VLESS UUID | The tunnel, piped to sing-box. A wrong path is a 404. |
 
@@ -323,6 +338,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 ├── rust/                  The server (dist\sphere-vpn.exe)
 │   └── src/
 │       ├── main.rs        HTTP server, routes, tunnel, supervisor, WARP registration, tests scheduler
+│       ├── blocklist.rs   Ad blocking: list download and checks, exceptions, counter
 │       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
 │       ├── devices.rs     Devices, subscriptions, tunnel UUID/path rewrite, path moves
 │       ├── history.rs     Test history (history.jsonl)
@@ -358,6 +374,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 | 401 even when signed in | No owner ids could be read (logged once), or the session's `sub` is not on the list. |
 | 403 "Sign in with your security key." | The session was not made with a security key. Only `/api/state` works without one. |
 | A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly eleven ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
+| A site or app breaks on one device | Turn its shield off to see whether the blocklist is the cause, then add the site under **Settings**, *Never block*. |
 | Remote devices are slow | Remote speed is capped by the home upload. Compare the remote test with the local WARP test on the page. |
 
 ## License

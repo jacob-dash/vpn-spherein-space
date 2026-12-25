@@ -14,6 +14,7 @@ const ICONS = {
   qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2v2h-2zM18 18h2v2h-2zM14 18h2M18 14h2"/>',
   newnym: '<path d="M16 3h5v5M21 3l-7 7M8 21H3v-5M3 21l7-7"/>',
   sub: '<path d="M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14"/><circle cx="6" cy="18" r="1.5"/>',
+  shield: '<path d="M12 3l7 3v5c0 4.6-2.9 8.2-7 10-4.1-1.8-7-5.4-7-10V6z"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   renew: '<path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/>',
   remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>',
@@ -25,6 +26,7 @@ let pendingExit = null;
 // (/api/links), only when they changed: the 4-second status poll never carries them.
 let links = {};
 let bridges = [];
+let allow = [];
 let linksId = null;
 async function loadLinks() {
   const r = await fetch('/api/links', { cache: 'no-store' });
@@ -32,8 +34,10 @@ async function loadLinks() {
   const j = await r.json();
   links = Object.fromEntries(j.devices.map((d) => [d.id, d]));
   bridges = j.bridges || [];
+  allow = j.allow || [];
   linksId = j.linksId;
   fillTor();
+  fillAllow();
 }
 async function linkFor(d) {
   if (!links[d.id] || (last && last.linksId !== linksId)) await loadLinks();
@@ -70,7 +74,8 @@ function icon(name) {
   return s;
 }
 const iconBtn = (name, title, onclick, extra = {}) =>
-  el('button', { type: 'button', class: `icon-btn ${extra.spin ? 'spin' : ''} ${extra.cls || ''}`, title, 'aria-label': title, disabled: extra.disabled,
+  el('button', { type: 'button', class: `icon-btn ${extra.spin ? 'spin' : ''} ${extra.cls || ''}`, title, 'aria-label': extra.label || title, disabled: extra.disabled,
+    role: extra.on == null ? null : 'switch', 'aria-checked': extra.on == null ? null : String(extra.on),
     onclick: (e) => { e.stopPropagation(); onclick(); } }, icon(name));
 const shape = (cls) => el('i', { class: `shape ${cls || ''}` });
 const ago = (t) => {
@@ -179,6 +184,9 @@ function deviceRow(d) {
       el('div', { class: 'name' }, d.name, d.open > 0 ? shape('up') : null),
       el('div', { class: 'note', text: `${d.label} · ${use}${traffic}` })),
     el('div', { class: 'actions' },
+      d.adblock == null ? null : iconBtn('shield', d.adblock ? 'Ads and trackers are blocked. Click to let them through.' : 'Block ads and trackers',
+        () => act(() => post('/api/devices', { action: 'adblock', id: d.id, on: !d.adblock }), d.adblock ? `Ads are let through on ${d.name}` : `Ads and trackers are blocked on ${d.name}`),
+        { on: d.adblock, label: `Block ads and trackers on ${d.name}` }),
       iconBtn('sub', `Copy ${d.name} subscription address`, () => withLink(d, (l) => copy(l.sub, 'Subscription address copied'))),
       iconBtn('copy', `Copy ${d.name} link`, () => withLink(d, (l) => copy(l.link, `${d.name} link copied`))),
       iconBtn('qr', `Show ${d.name} QR code`, () => withLink(d, (l) => showQr(d, l))),
@@ -215,7 +223,7 @@ function showQr(d, l, which = 'link') {
   if (!$('qr-dialog').open) $('qr-dialog').showModal();
 }
 function devices(s) {
-  const key = JSON.stringify(s.devices.map((d) => [d.id, d.name, d.profile, d.open, d.lastSeen && Math.floor(d.lastSeen / 60000), d.up, d.down]));
+  const key = JSON.stringify(s.devices.map((d) => [d.id, d.name, d.profile, d.adblock, d.open, d.lastSeen && Math.floor(d.lastSeen / 60000), d.up, d.down]));
   if ($('profiles').dataset.key !== key) {
     $('profiles').dataset.key = key;
     $('profiles').replaceChildren(...(s.devices.length ? s.devices.map(deviceRow) : [el('p', { class: 'hint', text: 'No devices yet. Add one below.' })]));
@@ -324,7 +332,19 @@ function fillTor() {
   $('tor-bridges').value = bridges.join('\n');
   torFilled = true;
 }
+let allowFilled = false;
+function fillAllow() {
+  if (allowFilled || !linksId) return;
+  $('ads-allow').value = allow.join('\n');
+  allowFilled = true;
+}
+function adblock(b) {
+  $('ads-note').textContent = b.entries
+    ? `${b.blocked.toLocaleString()} blocked · ${b.entries.toLocaleString()} names, updated ${ago(b.fetched)}${b.failed ? ' (last update failed)' : ''}`
+    : b.failed ? 'The list could not be fetched yet; it is tried again by itself' : 'Fetching the list…';
+}
 function settings(s) {
+  adblock(s.blocklist);
   const st = s.settings;
   if (document.activeElement !== $('path-rotation') && !$('path-form').dataset.dirty) $('path-rotation').value = st.pathRotation;
   const parts = [`Tunnel address moved ${ago(st.pathMovedAt)}`];
@@ -343,6 +363,13 @@ $('move-path').addEventListener('click', () => {
   if (confirm('Move the tunnel address now? Devices with an imported link stop working in a day; subscriptions follow by themselves.')) {
     act(() => post('/api/rotate', { scope: 'path' }), 'Tunnel address moved. The old one works for a day.');
   }
+});
+$('ads-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const list = $('ads-allow').value.split(/[\s,]+/).filter(Boolean);
+  act(() => post('/api/blocklist', { allow: list }), 'Exceptions saved').then((ok) => {
+    if (ok) { allowFilled = false; links = {}; linksId = null; }
+  });
 });
 $('tor-form').addEventListener('submit', (e) => {
   e.preventDefault();

@@ -14,7 +14,7 @@
 use base64::Engine;
 use serde_json::{json, Map, Value};
 
-use crate::config::{HOST, PROFILES};
+use crate::config::{user_for, HOST, PROFILES};
 use crate::util::{b64url, hex, now_iso, rand_bytes, truthy, uuid_v4};
 
 pub const MAX_DEVICES: usize = 32;
@@ -92,7 +92,7 @@ pub fn admit(s: &Map<String, Value>, selftest: Option<[u8; 16]>, uuid: &[u8; 16]
     for d in list(s) {
         let Some(u) = parse_uuid(str_of(&d, "uuid")) else { continue };
         if same16(&u, uuid) && found.is_none() {
-            if let Some(i) = internal(str_of(&d, "profile")) { found = Some(Admit { device: str_of(&d, "id").to_string(), internal: i }); }
+            if let Some(i) = internal(user_for(str_of(&d, "profile"), blocks_ads(&d))) { found = Some(Admit { device: str_of(&d, "id").to_string(), internal: i }); }
         }
     }
     if let (Some(t), None) = (selftest, &found) {
@@ -257,6 +257,16 @@ pub fn rename(s: &mut Map<String, Value>, id: &str, name: &str) -> Result<(), &'
     with_device(s, id, |d| { d.insert("name".into(), Value::from(name)); })
 }
 
+pub fn blocks_ads(d: &Map<String, Value>) -> bool { d.get("adblock").and_then(Value::as_bool).unwrap_or(false) }
+
+/// Blocks ads and trackers for one device, or stops doing so. Its open tunnels keep the old setting.
+pub fn set_adblock(s: &mut Map<String, Value>, id: &str, on: bool) -> Result<(), &'static str> {
+    let l = list(s);
+    let d = l.iter().find(|d| str_of(d, "id") == id).ok_or("Unknown device")?;
+    if user_for(str_of(d, "profile"), true) == str_of(d, "profile") { return Err("Tor devices are left as they are"); }
+    with_device(s, id, |d| { d.insert("adblock".into(), Value::Bool(on)); })
+}
+
 /// A new UUID and subscription address for one device (its old link stops working).
 pub fn renew(s: &mut Map<String, Value>, id: &str) -> Result<(), &'static str> {
     with_device(s, id, |d| {
@@ -368,6 +378,22 @@ mod tests {
         assert!(rewrite_early(&b64url(&vless(&parse_uuid(INT_TOR).unwrap())), &look).is_err());
         assert!(rewrite_early("!!notbase64", &look).is_err());
         assert!(rewrite_early(&b64url(&[0u8; 10]), &look).is_err());
+    }
+
+    #[test]
+    fn the_switch_changes_only_which_internal_user_a_device_gets() {
+        let mut s = state();
+        s.get_mut("users").unwrap()["warp-noads"] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd".into();
+        assert!(set_adblock(&mut s, "d1", true).is_err());   // a Tor device
+        assert!(set_adblock(&mut s, "nope", true).is_err());
+        let id = add(&mut s, "Laptop", "warp").unwrap();
+        let uuid = list(&s).iter().find(|d| d["id"] == id.as_str()).unwrap()["uuid"].as_str().and_then(parse_uuid).unwrap();
+        let links = links_id(&s);
+        for (on, first) in [(true, 0xdd), (false, 0xbb)] {
+            set_adblock(&mut s, &id, on).unwrap();
+            assert_eq!(admit(&s, None, &uuid).unwrap().internal[0], first);
+        }
+        assert_eq!(links_id(&s), links);
     }
 
     #[test]
