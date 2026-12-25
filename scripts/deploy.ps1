@@ -69,7 +69,12 @@ elseif ($Go) {
   if (-not (Test-Path $stamp)) { throw 'Nothing tested is staged: run deploy.ps1 -Stage first.' }
   $s = Get-Content $stamp -Raw | ConvertFrom-Json
   if ((Get-FileHash $next).Hash -ne $s.sha256) { throw 'dist\sphere-vpn.next.exe is not the exe the tests passed for: stage again.' }
-  if ((Get-Commit) -ne $s.commit) { throw 'The checkout has moved on since -Stage: stage again.' }
+  # The exe is the tested one. What the panel reads from the checkout as it runs must match it too,
+  # and no newer committed code may be waiting. Somebody's open edit elsewhere is not in the exe.
+  git -C $root diff --quiet $s.commit -- public bin.sha256
+  if ($LASTEXITCODE) { throw 'public\ or bin.sha256 differ from the staged commit: stage again.' }
+  git -C $root diff --quiet $s.commit HEAD -- rust
+  if ($LASTEXITCODE) { throw 'The code has moved on since -Stage: stage again.' }
   if (Test-Path $before) { throw "$before exists already: choose another -Change." }
   Switch-Exe $next $before
   Remove-Item $stamp
