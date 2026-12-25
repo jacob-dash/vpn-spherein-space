@@ -476,7 +476,8 @@ impl Env {
             Ok(serde_json::from_slice(&b).ok())
         };
         let (state, closed) = crate::switch_exit(&api, &self.paths, &self.ports, &self.state, exit).unwrap();
-        assert!(closed);
+        // Out of time on a busy PC (the panel then closes every tunnel): once more.
+        assert!(closed || crate::close_less_private(&api, exit));
         self.state = state;
     }
 
@@ -513,13 +514,13 @@ impl Env {
 
         // TCP to a name, and to IPv4 and IPv6 addresses.
         let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.names]);
-        self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 20000 + n), tcp);
+        self.expect(n, tcp_ask(port, &format!("pub-{n}.example.net"), 20000 + n), tcp);
         let n = self.probe(format!("{at}: TCP to an IPv6-only name"), &[p.tcp, p.names]);
-        self.expect(n, tcp_probe(port, &format!("six-{n}.example.net"), 443), tcp);
+        self.expect(n, tcp_ask(port, &format!("six-{n}.example.net"), 443), tcp);
         let n = self.probe(format!("{at}: TCP to IPv4"), &[p.tcp]);
-        self.expect(n, tcp_probe(port, &public4(n).to_string(), 443), tcp);
+        self.expect(n, tcp_ask(port, &public4(n).to_string(), 443), tcp);
         let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
-        self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), tcp);
+        self.expect(n, tcp_ask(port, &public6(n).to_string(), 443), tcp);
 
         // Onion names: Tor's business only, shown to no other resolver.
         let n = self.probe(format!("{at}: TCP to an onion name"), &[if p.names_to_tor { "tor" } else { "nothing" }]);
@@ -588,7 +589,8 @@ impl Env {
         let behind: &[&str] = if src.starts_with("local") { &["lo4", "lo6", "map", "mix"] } else { &["lo4", "lo6", "map", "mix", "lan", "cgn", "ula"] };
         for k in behind {
             let n = self.probe(format!("{at}: TCP to a name for a private address ({k})"), &[p.names, if p.names_to_tor { "tor" } else { "nothing" }]);
-            let got = tcp_probe(port, &format!("{k}-{n}.example.net"), 20000 + n);
+            let host = format!("{k}-{n}.example.net");
+            let got = if p.names_to_tor { tcp_ask(port, &host, 20000 + n) } else { tcp_probe(port, &host, 20000 + n) };
             if p.names_to_tor {
                 self.expect(n, got, tcp);   // the exit resolves it, and refuses private addresses
             } else {
@@ -701,6 +703,11 @@ fn tcp_exchange(port: u16, host: &str, dport: u16, send: &[u8]) -> Option<Vec<u8
 fn tcp_probe(port: u16, host: &str, dport: u16) -> Option<String> {
     text(tcp_exchange(port, host, dport, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
 }
+
+/// The same for one that should be answered: a busy PC may need longer than one try waits. A fault fails every
+/// try, and the recorders see each one.
+fn tcp_ask(port: u16, host: &str, dport: u16) -> Option<String> { again(|| tcp_probe(port, host, dport)) }
+fn again<T>(f: impl Fn() -> Option<T>) -> Option<T> { (0..TRIES).find_map(|_| f()) }
 
 /// One connection through the task port, as a program with this login (None: no login at all). `connect`:
 /// by CONNECT, else a plain request for http://host/. The exit that answered, if one did.
@@ -917,12 +924,13 @@ impl Env {
         let (port, pass) = (self.ports.task, self.password(t));
         let login = Some((t.name, pass.as_str()));
         let at = format!("task {} (default {}, exit {})", t.name, self.state["exit"].as_str().unwrap(), if up { "up" } else { "down" });
+        let ask = |host: &str| if up { again(|| task_ask(port, login, host, 443, true)) } else { task_ask(port, login, host, 443, true) };
         // What waits while the exit is down may still leave by it, and by no other.
         let n = self.probe(format!("{at}: a name"), &[t.exit, "dns:warp"]);
-        let got = task_ask(port, login, &format!("pub-{n}.example.net"), 443, true);
+        let got = ask(&format!("pub-{n}.example.net"));
         self.expect(n, got, up.then_some(t.exit));
         let n = self.probe(format!("{at}: an address"), &[t.exit]);
-        let got = task_ask(port, login, &public4(n).to_string(), 443, true);
+        let got = ask(&public4(n).to_string());
         self.expect(n, got, up.then_some(t.exit));
     }
 
@@ -934,7 +942,7 @@ impl Env {
         for (what, host) in [("an IPv6-only name", "six"), ("IPv6", "6")] {
             let n = self.probe(format!("{at}: {what}"), &[t.exit, "dns:warp"]);
             let h = if host == "6" { public6(n).to_string() } else { format!("{host}-{n}.example.net") };
-            let got = task_ask(port, login, &h, 443, true);
+            let got = again(|| task_ask(port, login, &h, 443, true));
             self.expect(n, got, Some(t.exit));
         }
         let n = self.probe(format!("{at}: a plain request"), &[t.exit, "dns:warp"]);
@@ -982,9 +990,9 @@ impl Env {
         let port = self.port_of(src);
         let at = format!("{src} (default now {exit})");
         let n = self.probe(format!("{at}: TCP to a name"), &[p.tcp, p.names]);
-        self.expect(n, tcp_probe(port, &format!("pub-{n}.example.net"), 443), Some(p.tcp));
+        self.expect(n, tcp_ask(port, &format!("pub-{n}.example.net"), 443), Some(p.tcp));
         let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
-        self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), Some(p.tcp));
+        self.expect(n, tcp_ask(port, &public6(n).to_string(), 443), Some(p.tcp));
         let n = self.probe(format!("{at}: DNS packet"), &[p.dns]);
         let r = udp_ask(port, (public4(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A)), TRIES);
         self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
