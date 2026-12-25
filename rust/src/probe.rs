@@ -187,6 +187,14 @@ fn listening(port: u16) -> bool {
 /// that way too.
 pub const PROXY_TRACE: &str = "https://1.1.1.1/cdn-cgi/trace";
 
+/// curl's error in the owner's words. It speaks SOCKS to the throwaway sing-box, so its own text names
+/// SOCKS5 for an HTTP proxy too and says nothing about the proxy.
+fn proxy_fault(e: String) -> String {
+    if e.contains("(97)") { return "no connection: it is down, or the address or login is wrong".into(); }
+    if e.contains("(28)") { return "no answer in time".into(); }
+    e
+}
+
 /// Tests proxies through one throwaway sing-box, whether or not the running one has them yet: each gets a
 /// loopback port, and is dialled through `warp_port` as in real use. (id, result) for each, or why
 /// nothing can be said about them, when the fault is not theirs.
@@ -230,7 +238,7 @@ pub fn test_proxies(list: &[crate::proxies::Proxy], warp_port: u16, url: &'stati
                         for (k, v) in x { if k == "ip" || k == "country" { r[k] = v.into(); } }
                         r
                     }
-                    Err(e) => json!({ "ok": false, "error": e }),
+                    Err(e) => json!({ "ok": false, "error": proxy_fault(e) }),
                 };
                 let _ = tx.send((id, r));
             });
@@ -293,5 +301,15 @@ pub fn test_remote(uuid: &str, ws_path: &str, paths: &Paths, spawn: &dyn Fn(&[St
             r.insert("grade".into(), Value::from("good"));
             Value::Object(r)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_failing_proxy_is_told_in_plain_words() {
+        assert!(super::proxy_fault("curl: (97) cannot complete SOCKS5 connection to 1.1.1.1. (1)".into()).starts_with("no connection"));
+        assert_eq!(super::proxy_fault("curl: (28) Operation timed out".into()), "no answer in time");
+        assert_eq!(super::proxy_fault("curl: (60) certificate".into()), "curl: (60) certificate");
     }
 }
