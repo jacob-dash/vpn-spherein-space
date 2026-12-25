@@ -88,9 +88,11 @@ pub fn curl(args: &[&str], timeout_sec: u64) -> Ran {
 }
 
 // { ip, country, colo, warp } or Err(message)
-fn identity(port: u16, timeout: u64) -> Result<Vec<(&'static str, String)>, String> {
+fn identity(port: u16, timeout: u64) -> Result<Vec<(&'static str, String)>, String> { identity_at(port, timeout, TRACE) }
+
+fn identity_at(port: u16, timeout: u64, url: &str) -> Result<Vec<(&'static str, String)>, String> {
     let via = format!("127.0.0.1:{port}");
-    let r = curl(&["--socks5-hostname", &via, TRACE], timeout);
+    let r = curl(&["--socks5-hostname", &via, url], timeout);
     if !r.ok {
         return Err(r.err);
     }
@@ -179,6 +181,66 @@ fn free_port() -> std::io::Result<u16> {
 
 fn listening(port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(2)).is_ok()
+}
+
+/// The page a proxy is tested with. An address, not a name, because the tasks' connections reach a proxy
+/// that way too.
+pub const PROXY_TRACE: &str = "https://1.1.1.1/cdn-cgi/trace";
+
+/// Tests proxies through one throwaway sing-box, whether or not the running one has them yet: each gets a
+/// loopback port, and is dialled through `warp_port` as in real use. (id, result) for each.
+pub fn test_proxies(list: &[crate::proxies::Proxy], warp_port: u16, url: &'static str, paths: &Paths, spawn: &dyn Fn(&[String]) -> Result<Child, String>) -> Vec<(String, Value)> {
+    let fail = |e: &str| json!({ "ok": false, "error": e });
+    let all = |e: &str| list.iter().map(|p| (p.id.clone(), fail(e))).collect::<Vec<_>>();
+    if list.is_empty() { return Vec::new(); }
+    // All held at once, so no two are the same.
+    let held: Vec<_> = list.iter().filter_map(|_| crate::blocklist::free_port(&[]).ok()).collect();
+    let ports: Vec<u16> = held.iter().map(|h| h.2).collect();
+    if ports.len() != list.len() { return all("no free port"); }
+    let mut outbounds = vec![json!({ "type": "block", "tag": "refused" }), json!({ "type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": warp_port, "version": "5" })];
+    outbounds.extend(list.iter().map(|p| p.outbound("warp")));
+    let cfg = json!({
+        "log": { "level": "panic" },
+        "inbounds": list.iter().zip(&ports).map(|(p, port)| json!({ "type": "socks", "tag": format!("in-{}", p.id), "listen": "127.0.0.1", "listen_port": port })).collect::<Vec<_>>(),
+        "outbounds": outbounds,
+        "route": { "rules": list.iter().map(|p| json!({ "inbound": [format!("in-{}", p.id)], "outbound": p.tag() })).collect::<Vec<_>>(), "final": "refused" },
+    });
+    // It holds the proxies' passwords: removed in every case, and at the next start if the panel dies here.
+    let file = paths.proxy_test();
+    if let Err(e) = write_atomic(std::path::Path::new(&file), cfg.to_string().as_bytes()) { return all(&e.to_string()); }
+    drop(held);
+    let mut child = match spawn(&["run".to_string(), "-c".to_string(), file.clone()]) {
+        Ok(c) => c,
+        Err(e) => { let _ = std::fs::remove_file(&file); return all(&e); }
+    };
+    let until = Instant::now() + Duration::from_secs(60);   // it has taken half a minute on a busy PC
+    while Instant::now() < until && !listening(ports[ports.len() - 1]) { std::thread::sleep(Duration::from_millis(250)); }
+    let mut out = Vec::new();
+    for some in list.iter().zip(&ports).collect::<Vec<_>>().chunks(8) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (p, port) in some {
+            let (tx, id, port) = (tx.clone(), p.id.clone(), **port);
+            spawn_thread("proxy-test", 128 * 1024, move || {
+                let t0 = Instant::now();
+                let r = match identity_at(port, 20, url) {
+                    Ok(x) => {
+                        let mut r = json!({ "ok": true, "ms": t0.elapsed().as_millis() as u64 });
+                        for (k, v) in x { if k == "ip" || k == "country" { r[k] = v.into(); } }
+                        r
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                };
+                let _ = tx.send((id, r));
+            });
+        }
+        drop(tx);
+        out.extend(rx.iter());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&file);
+    for p in list { if !out.iter().any(|(id, _)| *id == p.id) { out.push((p.id.clone(), fail("could not be tested"))); } }
+    out
 }
 
 /// `spawn` starts the pinned sing-box with these arguments (checked against bin.sha256 and

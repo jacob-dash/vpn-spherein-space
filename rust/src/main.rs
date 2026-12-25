@@ -20,6 +20,7 @@ mod history;
 mod leak_test;
 mod owners;
 mod probe;
+mod proxies;
 mod sphere_auth;
 mod sphere_kit;
 mod tor;
@@ -234,6 +235,9 @@ struct App {
     blocklist_error: Mutex<Option<String>>,
     blocklist_files: Mutex<()>,          // one writer of the blocklist's files at a time; held only while writing
     blocklist_written: Mutex<Option<Instant>>,   // a change sing-box may have missed (blocklist_keeper)
+    proxy_health: Mutex<proxies::Health>,   // test results per proxy (proxy-health.json)
+    proxy_slots: Mutex<proxies::Slots>,     // where each task's selector stands
+    proxy_testing: AtomicBool,
     mutate: Mutex<()>,   // one state-changing request at a time
     started: Instant,
     pinned: Vec<(String, String)>,   // file -> sha256, from bin.sha256
@@ -851,6 +855,109 @@ fn set_allowed(list: Vec<String>) -> Result<(), Fail> {
     blocklist::write_allowed(&a.paths, &st).map_err(|e| Fail::Internal(format!("cannot write the exceptions: {e}")))
 }
 
+// ---------------------------------------------------------------- proxies ----
+/// Puts every task's selector where it belongs (one task: only that one, whose job starts if `next`).
+fn steer(only: Option<&'static config::Task>, next: bool) -> Result<String, String> {
+    let a = app();
+    let mut slots = lock(&a.proxy_slots);
+    let st = lock(&a.state).clone();
+    let health = lock(&a.proxy_health).clone();
+    let mut out = Ok(String::new());
+    for t in config::TASKS.iter().filter(|t| only.map(|o| o.name == t.name).unwrap_or(true)) {
+        let r = proxies::steer(&api, &st, &health, &mut slots, t, now_ms(), next);
+        if out.is_ok() { out = r; }
+    }
+    out
+}
+
+/// A task's question through its own login (proxies::Control).
+fn task_asks(t: &'static config::Task, next: bool) -> (u16, Value) {
+    match steer(Some(t), next) {
+        Ok(on) => proxies::told(&lock(&app().state).clone(), &on),
+        Err(_) => (503, json!({ "error": "the VPN is starting" })),
+    }
+}
+
+/// Tests these proxies (None: all that are switched on) and moves the tasks off the ones that fail.
+/// False when a test was already running.
+fn test_proxies(ids: Option<Vec<String>>) -> bool {
+    let a = app();
+    if a.proxy_testing.swap(true, Ordering::SeqCst) { return false; }
+    let list: Vec<proxies::Proxy> = proxies::list(&lock(&a.state)).into_iter().filter(|p| ids.as_ref().map(|i| i.contains(&p.id)).unwrap_or(p.on)).collect();
+    if !list.is_empty() {
+        let sb = join(&a.paths.bin, "sing-box.exe");
+        let results = probe::test_proxies(&list, a.ports.warp, probe::PROXY_TRACE, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text));
+        let known: Vec<String> = proxies::list(&lock(&a.state)).into_iter().map(|p| p.id).collect();
+        let mut h = lock(&a.proxy_health);
+        for (id, r) in &results { proxies::note(&mut h, id, r, now_ms()); }
+        h.retain(|id, _| known.contains(id));
+        let failed = results.iter().filter(|(_, r)| !test_ok(r)).count();
+        log!("tested {} prox{}: {failed} failed", results.len(), if results.len() == 1 { "y" } else { "ies" });
+        let text = Value::Object(h.clone()).to_string();
+        drop(h);
+        let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.proxy_health()), text.as_bytes());
+        let _ = steer(None, false);
+    }
+    a.proxy_testing.store(false, Ordering::SeqCst);
+    true
+}
+
+// Every few seconds: the tasks' selectors (a restarted sing-box starts a pool on "refused"). Every two
+// minutes: does the proxy each task is on still answer? Every half hour all are tested, and the ones that
+// failed every five minutes. Without a proxy there is nothing to do.
+fn proxy_keeper() {
+    let a = app();
+    let (mut all_at, mut failed_at, mut alive_at) = (None::<Instant>, Instant::now(), Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        let list = proxies::list(&lock(&a.state));
+        if !lock(&a.procs[0].info).running { continue; }
+        let _ = steer(None, false);
+        if list.is_empty() { continue; }
+        if all_at.map(|t| t.elapsed() >= Duration::from_secs(30 * 60)).unwrap_or(true) {
+            if test_proxies(None) { (all_at, failed_at) = (Some(Instant::now()), Instant::now()); }
+        } else if failed_at.elapsed() >= RECHECK {
+            failed_at = Instant::now();
+            let h = lock(&a.proxy_health).clone();
+            let bad: Vec<String> = list.iter().filter(|p| p.on && !h.get(&p.id).map(test_ok).unwrap_or(false)).map(|p| p.id.clone()).collect();
+            if !bad.is_empty() { test_proxies(Some(bad)); }
+        } else if alive_at.elapsed() >= Duration::from_secs(120) {
+            alive_at = Instant::now();
+            let on: Vec<String> = lock(&a.proxy_slots).values().filter_map(|s| s.on.strip_prefix("p-").map(str::to_string)).collect();
+            let dead: Vec<String> = on.into_iter().filter(|id| { let tag = format!("p-{id}"); !proxies::answers(&api, &tag) && !proxies::answers(&api, &tag) }).collect();
+            if !dead.is_empty() { test_proxies(Some(dead)); }
+        }
+    }
+}
+
+/// Puts the edited list into use: checked by sing-box first, then sing-box alone is restarted. Every
+/// connection through it drops for a few seconds.
+fn apply_proxies() -> Result<(), Fail> {
+    let a = app();
+    change(|st| {
+        proxies::apply(st);
+        let file = join(&a.paths.data, "sing-box.check.json");
+        let text = config::sing_box_config(st, &a.ports, &a.paths).to_string();
+        let checked = sphere_kit::write_atomic(std::path::Path::new(&file), text.as_bytes()).map_err(|e| e.to_string())
+            .and_then(|_| blocklist::run_sing_box(&a.paths, &a.pinned, &["check", "-c", &file]));
+        let _ = fs::remove_file(&file);
+        if let Err(e) = checked { log!("sing-box refuses the new proxies: {e}"); return Err(Fail::Bad("sing-box refuses this list; the old one stays")); }
+        config::save_sing_box(&a.paths, st, &a.ports).map_err(|e| Fail::Internal(format!("cannot write sing-box.json: {e}")))
+    })?;
+    restart_sing_box();
+    Ok(())
+}
+
+/// Ends sing-box on purpose; the supervisor starts it again at once with the sing-box.json there is.
+fn restart_sing_box() {
+    let p = &app().procs[0];
+    let handle = lock(&p.handle);   // held, so the process cannot be reaped and its handle reused meanwhile
+    if let Some(h) = *handle {
+        { let mut i = lock(&p.info); i.expect_exit = true; i.killed = true; }
+        unsafe { TerminateProcess(h as *mut c_void, 0); }
+    }
+}
+
 fn save_blocked() {
     let a = app();
     let n = a.blocked.load(Ordering::Relaxed);
@@ -1251,6 +1358,15 @@ fn settings(state: &Map<String, Value>) -> Value {
     })
 }
 
+fn proxy_view() -> Value {
+    let a = app();
+    let state = lock(&a.state).clone();
+    let health = lock(&a.proxy_health).clone();   // no lock is held while waiting for the next one
+    let mut v = proxies::view(&state, &health, &lock(&a.proxy_slots));
+    v["testing"] = a.proxy_testing.load(Ordering::SeqCst).into();
+    v
+}
+
 /// The blocklist and how much it refused: numbers only. The exceptions themselves come with the links.
 fn blocklist_state(state: &Map<String, Value>) -> Value {
     let a = app();
@@ -1360,6 +1476,7 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             return Ok(json_resp(200, history::read(&a.paths.history(), since)));
         }
         if !strong { return Ok(error(403, NEED_KEY)); }
+        if p == "/api/proxies" { return Ok(json_resp(200, proxy_view())); }
         if p == "/api/links" { return Ok(json_resp(200, links())); }
         if let Some((file, ctype)) = static_file(p) {
             let path = join(&join(&a.paths.root, "public"), file);
@@ -1484,6 +1601,7 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
             let n = list.len();
             answer(set_allowed(list), || log!("{login} set {n} exception(s) to the blocklist"))
         }
+        "/api/proxies" => proxy_change(&login, &body),
         "/api/tor" => {
             let strings = |k: &str| body.get(k).and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
@@ -1493,6 +1611,40 @@ fn signed_in_route(s: &mut TcpStream, req: &Req, p: &str, who: &Map<String, Valu
         }
         _ => Ok(error(404, "Not found")),
     }
+}
+
+// The proxies, pools and tasks. Nothing here logs an address, a name or a password.
+fn proxy_change(login: &str, body: &Map<String, Value>) -> Result<Resp, String> {
+    let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let id = text("id");
+    let action = text("action");
+    let test = |ids: Vec<String>| { spawn_thread("proxy-tests", 256 * 1024, move || {
+        // A run that is under way may not have these yet: wait for it.
+        for _ in 0..60 { if test_proxies(Some(ids.clone())) { break; } std::thread::sleep(Duration::from_secs(5)); }
+    }); };
+    let r: Result<(), Fail> = match action.as_str() {
+        "add" => change(|s| Ok(proxies::add(s, &text("text"), &text("kind"), &text("label"))?)).map(test),
+        "label" => { let Some(l) = devices::clean_name(&text("label")) else { return Ok(error(400, "Give the proxy a label")) }; change(|s| Ok(proxies::edit(s, &id, |p| p.label = l)?)) }
+        "switch" => { let on = truthy(body.get("on")); change(|s| Ok(proxies::edit(s, &id, |p| p.on = on)?)).map(|_| if on { test(vec![id.clone()]) }) }
+        "remove" => change(|s| Ok(proxies::remove(s, &id)?)),
+        "test" => { if id.is_empty() { spawn_thread("proxy-tests", 256 * 1024, || { test_proxies(None); }); } else { test(vec![id.clone()]); } Ok(()) }
+        "apply" => apply_proxies(),
+        "pool" => {
+            let l: Vec<String> = body.get("proxies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            change(|s| Ok(proxies::set_pool(s, (!id.is_empty()).then_some(id.as_str()), &text("name"), &l)?)).map(|_| ())
+        }
+        "remove-pool" => change(|s| Ok(proxies::remove_pool(s, &id)?)),
+        // sing-box.json too: a sing-box that restarts must not start a task on the exit it had before.
+        "task" => change(|s| {
+            proxies::set_task(s, &text("task"), &text("exit"), &text("rotate"), body.get("minutes").and_then(Value::as_u64).unwrap_or(30))?;
+            config::save_sing_box(&app().paths, s, &app().ports).map_err(|e| Fail::Internal(format!("cannot write sing-box.json: {e}")))
+        }),
+        _ => return Ok(error(400, "Unknown action")),
+    };
+    answer(r, || {
+        if action != "test" && action != "label" { let _ = steer(None, false); }
+        log!("{login} changed the proxies: {action}");
+    })
 }
 
 fn fail_resp(e: Fail) -> Result<Resp, String> {
@@ -1879,10 +2031,12 @@ fn end_leftovers(paths: &Paths) {
 // remote-test.json holds a UUID and the secret path; a run that died mid-test left it behind.
 fn remove_remote_test_leftovers(paths: &Paths) {
     let _ = fs::remove_file(paths.remote_test());
+    let _ = fs::remove_file(paths.proxy_test());
+    let _ = fs::remove_file(join(&paths.data, "sing-box.check.json"));
     if let Ok(dir) = fs::read_dir(&paths.data) {
         for e in dir.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("remote-test.json.") && n.ends_with(".tmp") { let _ = fs::remove_file(e.path()); }
+            if ["remote-test.json.", "proxy-test.json.", "sing-box.check.json."].iter().any(|p| n.starts_with(p)) && n.ends_with(".tmp") { let _ = fs::remove_file(e.path()); }
         }
     }
 }
@@ -1931,6 +2085,11 @@ fn main() {
         Ok(c) => { ports.blocked = c.port; c.blocked }
         Err(e) => { log!("cannot start the counter for blocked names: {e}. Nothing is blocked until the next start"); Arc::new(AtomicU64::new(so_far)) }
     };
+    match proxies::Control::start(Arc::new(task_asks), &ports.fixed()) {
+        Ok(c) => { ports.control = c.port; state.insert("controlSecret".into(), c.secret.into()); }
+        Err(e) => { log!("cannot start the port where tasks ask for their next proxy: {e}. They stay on one until the next start"); }
+    }
+    let proxy_health = fs::read(paths.proxy_health()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default();
     let written = config::save_state(&paths, &state)
         .and_then(|_| config::save_sing_box(&paths, &state, &ports))
         .and_then(|_| sphere_kit::write_atomic(std::path::Path::new(&paths.torrc()), config::torrc(&state, &ports, &paths).as_bytes()));
@@ -1962,12 +2121,14 @@ fn main() {
         tor_progress: AtomicU32::new(0), testing: AtomicBool::new(false), tunnels: Mutex::new(Tunnels::default()), mutate: Mutex::new(()),
         live: Mutex::new(HashMap::new()), next_tunnel: AtomicU64::new(1), selftest: Mutex::new(None),
         stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false), blocked, blocklist_error: Mutex::new(None), blocklist_files: Mutex::new(()), blocklist_written: Mutex::new(None),
+        proxy_health: Mutex::new(proxy_health), proxy_slots: Mutex::new(proxies::Slots::new()), proxy_testing: AtomicBool::new(false),
         started: Instant::now(), pinned, tor_helpers, job,
     });
     let started = spawn_thread("supervise-sing-box", 256 * 1024, move || supervise(0, sb_exe, sb_args, sb_log))
         && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
         && spawn_thread("scheduler", 256 * 1024, scheduler)
         && spawn_thread("blocklist", 256 * 1024, blocklist_keeper)
+        && spawn_thread("proxies", 256 * 1024, proxy_keeper)
         && spawn_thread("housekeeping", 128 * 1024, housekeeping);
     if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
     log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });

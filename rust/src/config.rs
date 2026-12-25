@@ -48,9 +48,9 @@ pub fn internal_users() -> impl Iterator<Item = &'static str> {
     PROFILES.iter().map(|p| p.name).chain(BLOCKING.iter().map(|(_, u)| *u))
 }
 
-/// A program with a login of its own on the task port, and the one outbound it leaves by. The name
-/// is its user name there; its password is in state.json under "tasks". A pool of proxies would be
-/// another outbound to name here.
+/// A program with a login of its own on the task port, and the exit it uses until the page says
+/// otherwise (proxies.rs: WARP, Tor or a pool of proxies). The name is its user name there; its password
+/// is in state.json under "tasks".
 pub struct Task {
     pub name: &'static str,
     pub exit: &'static str,
@@ -72,9 +72,10 @@ pub struct Ports {
     pub task: u16,        // HTTP proxy with a password per task (TASKS); hostlink takes it to the cluster
     pub blocked: u16,     // the panel's own counter of what the blocklist refused; Windows picks it at each start.
                           // 0: there is none, and the configuration comes without the blocklist
+    pub control: u16,     // where a task asks for its next proxy (proxies::Control); the same goes for it
 }
 
-pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084, blocked: 0 };
+pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084, blocked: 0, control: 0 };
 
 impl Ports {
     /// Every port with a fixed number.
@@ -100,7 +101,7 @@ impl Ports {
         if let Some(x) = p.iter().find(|x| live.contains(x)) {
             return Err(format!("SPHERE_VPN_TEST_PORTS uses port {x}, which the live panel owns"));
         }
-        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9], task: p[10], blocked: 0 })
+        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9], task: p[10], blocked: 0, control: 0 })
     }
 }
 
@@ -147,6 +148,8 @@ impl Paths {
     pub fn sing_box_json(&self) -> String { join(&self.data, "sing-box.json") }
     pub fn torrc(&self) -> String { join(&self.data, "torrc") }
     pub fn remote_test(&self) -> String { join(&self.data, "remote-test.json") }
+    pub fn proxy_test(&self) -> String { join(&self.data, "proxy-test.json") }
+    pub fn proxy_health(&self) -> String { join(&self.data, "proxy-health.json") }
     /// sing-box's cache file, written by versions before 2026-12-24.
     pub fn cache_db(&self) -> String { join(&self.data, "cache.db") }
     pub fn children(&self) -> String { join(&self.data, "children.pids") }
@@ -345,11 +348,15 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // Tasks come first and leave no way on: each one by its own exit, whatever the default exit is, and
     // never to a private address, typed or behind a name. The last rule refuses what none matched, so
     // a task can't fall through to the rules for devices, which look at user names too.
+    for t in TASKS.iter().filter(|_| ports.control != 0) {
+        // A task asking the panel for its next proxy. sing-box signs in there as that task.
+        rules.push(json!({ "inbound": ["tasks"], "auth_user": [t.name], "domain": [crate::proxies::CONTROL_HOST], "outbound": format!("control-{}", t.name) }));
+    }
     rules.extend(no_way_home("tasks"));
     rules.push(json!({ "inbound": ["tasks"], "action": "resolve" }));
     rules.extend(no_way_home("tasks"));
     for t in TASKS.iter() {
-        rules.push(json!({ "inbound": ["tasks"], "auth_user": [t.name], "outbound": t.exit }));
+        rules.push(json!({ "inbound": ["tasks"], "auth_user": [t.name], "outbound": crate::proxies::selector(t) }));
     }
     rules.push(json!({ "inbound": ["tasks"], "action": "reject" }));
     // Nothing that comes in over the tunnel may reach this PC or the home network.
@@ -480,6 +487,11 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         drop("/dns/servers", &counter);
         drop("/outbounds", &counter);
         drop("/route/rule_set", &|_| true);
+    }
+    if let Some(o) = config["outbounds"].as_array_mut() {
+        o.extend(crate::proxies::outbounds(s));
+        if ports.control != 0 { o.extend(TASKS.iter().map(|t| json!({ "type": "socks", "tag": format!("control-{}", t.name), "server": "127.0.0.1", "server_port": ports.control, "version": "5",
+            "username": t.name, "password": s.get("controlSecret").cloned().unwrap_or(Value::Null) }))); }
     }
     config
 }

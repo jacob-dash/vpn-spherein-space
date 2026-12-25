@@ -17,6 +17,7 @@ const ICONS = {
   shield: '<path d="M12 3l7 3v5c0 4.6-2.9 8.2-7 10-4.1-1.8-7-5.4-7-10V6z"/>',
   edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/>',
   renew: '<path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4"/>',
+  power: '<path d="M12 3v9M6.3 7.3a8 8 0 1 0 11.4 0"/>',
   remove: '<path d="M5 7h14M10 7V5h4v2M7 7l1 13h8l1-13"/>',
 };
 let last = null;
@@ -324,6 +325,98 @@ for (const b of document.querySelectorAll('.seg button')) {
   });
 }
 
+// ---------------------------------------------------------------- proxies ----
+// Fetched on their own while the panel is open (and once, for its summary line). The page never gets a
+// proxy's name or password back.
+let px = null;
+let pxOpen = false;
+async function loadProxies() {
+  const r = await fetch('/api/proxies', { cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  px = await r.json();
+  drawProxies();
+}
+const pxAct = (body, ok) => act(() => post('/api/proxies', body), ok).then((done) => { loadProxies().catch(() => {}); return done; });
+function proxyRow(p) {
+  const t = p.test;
+  const state = !p.on ? '' : !t ? '' : t.ok ? 'up' : 'down';
+  const what = !p.on ? 'Switched off' : !t ? 'Not tested yet' : t.ok ? `${place(t)} · ${t.ip} · ${t.ms} ms` : `${t.error || 'Failed'} · last worked ${ago(t.lastOk)}`;
+  return el('div', { class: `profile ${p.on ? '' : 'off'}`, style: { '--c': p.on ? 'var(--accent)' : 'var(--none)' } },
+    el('i', { class: 'swatch' }),
+    el('div', { class: 'device-main' },
+      el('div', { class: 'name' }, p.label, shape(state)),
+      el('div', { class: 'note', text: `${p.kind === 'http' ? 'HTTP' : 'SOCKS5'} ${p.address}${p.applied ? '' : ' · not in use yet'}` }),
+      el('div', { class: 'note', text: what })),
+    el('div', { class: 'actions' },
+      iconBtn('power', p.on ? 'Switch off' : 'Switch on', () => pxAct({ action: 'switch', id: p.id, on: !p.on }), { on: p.on, label: `Use ${p.label}` }),
+      iconBtn('test', `Test ${p.label}`, () => pxAct({ action: 'test', id: p.id }, 'Test started'), { disabled: px.testing, spin: px.testing }),
+      iconBtn('edit', `Rename ${p.label}`, () => {
+        const label = prompt('Label', p.label);
+        if (label && label.trim() && label !== p.label) pxAct({ action: 'label', id: p.id, label }, 'Renamed');
+      }),
+      iconBtn('remove', `Remove ${p.label}`, () => { if (confirm(`Remove ${p.label}?`)) pxAct({ action: 'remove', id: p.id }); }, { cls: 'danger' })));
+}
+function poolBox(p) {
+  const save = (name, proxies) => pxAct({ action: 'pool', id: p.id, name, proxies });
+  return el('div', { class: 'px-box' },
+    el('div', { class: 'top' }, el('b', { text: p.name }),
+      iconBtn('edit', `Rename ${p.name}`, () => { const name = prompt('Pool name', p.name); if (name && name.trim() && name !== p.name) save(name, p.proxies); }),
+      iconBtn('remove', `Remove ${p.name}`, () => { if (confirm(`Remove the pool ${p.name}?`)) pxAct({ action: 'remove-pool', id: p.id }); }, { cls: 'danger' })),
+    px.list.length ? el('div', { class: 'checks' }, ...px.list.map((x) => {
+      const c = el('input', { type: 'checkbox', checked: p.proxies.includes(x.id) });
+      c.addEventListener('change', () => save(p.name, px.list.map((y) => y.id).filter((id) => (id === x.id ? c.checked : p.proxies.includes(id)))));
+      return el('label', {}, c, x.label);
+    })) : el('p', { class: 'hint', text: 'No proxies yet' }));
+}
+function taskBox(t) {
+  const pool = t.exit.startsWith('pool:');
+  const save = (more) => pxAct({ action: 'task', task: t.name, exit: t.exit, rotate: t.rotate, minutes: t.minutes, ...more }, 'Saved');
+  const pick = (label, value, options, onpick) => {
+    const s = el('select', { 'aria-label': `${label} for ${t.name}` }, ...options.map(([v, text]) => el('option', { value: v, text })));
+    s.value = value;
+    s.addEventListener('change', () => onpick(s.value));
+    return s;
+  };
+  const min = el('input', { type: 'number', min: '1', max: '1440', value: t.minutes, 'aria-label': 'Minutes' });
+  min.addEventListener('change', () => save({ minutes: Number(min.value) }));
+  const now = !t.now ? 'Nothing used yet' : t.now === 'refused' ? 'No proxy works: refused' : EXITS[t.now] && !pool ? `Leaves by ${EXITS[t.now].short}` : `On ${t.now}, which last worked ${ago(t.lastOk)}`;
+  return el('div', { class: 'px-box' },
+    el('div', { class: 'top' }, el('b', { text: t.name }), pool ? shape(t.now === 'refused' || !t.now ? 'down' : 'up') : null),
+    el('div', { class: 'row' },
+      pick('Exit', t.exit, [['warp', 'WARP'], ['tor', 'Tor'], ...px.pools.map((p) => [`pool:${p.id}`, `Pool: ${p.name}`])], (exit) => save({ exit })),
+      pool ? pick('Rotation', t.rotate, [['fixed', 'Stay on one'], ['job', 'New one per job'], ['minutes', 'New one every']], (rotate) => save({ rotate })) : null,
+      pool && t.rotate === 'minutes' ? el('label', { class: 'hint' }, min, ' minutes') : null),
+    el('p', { class: 'hint', text: now }));
+}
+let pxDrawn = '';
+function drawProxies() {
+  const on = px.list.filter((p) => p.on);
+  const failing = on.filter((p) => p.test && !p.test.ok).length;
+  $('proxies-sub').textContent = px.list.length ? [`${on.length} in use`, failing ? `${failing} failing` : null, px.pending ? 'changes to apply' : null].filter(Boolean).join(' · ') : 'None';
+  // Not while something in it has the focus: a redraw would take it away.
+  const key = JSON.stringify([px, Math.floor(Date.now() / 60000)]);
+  if (key === pxDrawn || ['SELECT', 'INPUT'].includes(document.activeElement?.tagName) && document.activeElement.closest('.px-box') && !busy) return;
+  pxDrawn = key;
+  $('px-pending').hidden = !px.pending;
+  $('px-test').disabled = px.testing || !on.length;
+  $('px-test').classList.toggle('spin', px.testing);
+  $('px-list').replaceChildren(...(px.list.length ? px.list.map(proxyRow) : [el('p', { class: 'hint', text: 'No proxies yet' })]));
+  $('px-pools').replaceChildren(...px.pools.map(poolBox));
+  $('px-tasks').replaceChildren(...px.tasks.map(taskBox));
+}
+$('px-test').append(icon('test'));
+$('px-test').addEventListener('click', () => pxAct({ action: 'test' }, 'Testing every proxy…'));
+$('px-apply').addEventListener('click', () => { pxAct({ action: 'apply' }, 'Applied. Devices connect again by themselves.'); });
+$('px-add').addEventListener('submit', (e) => {
+  e.preventDefault();
+  pxAct({ action: 'add', text: $('px-text').value, kind: $('px-kind').value, label: $('px-label').value }, 'Added; testing').then((ok) => { if (ok) { $('px-text').value = ''; $('px-label').value = ''; } });
+});
+$('px-pool-add').addEventListener('submit', (e) => {
+  e.preventDefault();
+  pxAct({ action: 'pool', name: $('px-pool-name').value, proxies: [] }).then((ok) => { if (ok) $('px-pool-name').value = ''; });
+});
+$('proxies-panel').addEventListener('toggle', () => { pxOpen = $('proxies-panel').open; if (pxOpen) loadProxies().catch(() => {}); });
+
 // --------------------------------------------------------------- settings ----
 let torFilled = false;
 function fillTor() {
@@ -423,6 +516,7 @@ function render(s) {
   }
   settings(s);
   details(s);
+  if ((pxOpen || !px) && !busy) loadProxies().catch(() => {});
   // History: when a test run ends, and every 10 minutes.
   if ((wasTesting && !s.testing) || Date.now() - historyAt > 6e5) loadHistory().catch(() => {});
   wasTesting = s.testing;
