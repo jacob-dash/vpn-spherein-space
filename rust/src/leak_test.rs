@@ -111,13 +111,13 @@ fn dns_answer(q: &[u8], notimp: bool) -> Vec<u8> {
 enum What { Tcp, Udp, Dns }
 
 #[derive(Clone, Debug)]
-struct Event { via: &'static str, what: What, host: String, port: u16 }
+struct Event { at: Instant, via: &'static str, what: What, host: String, port: u16 }
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<Event>>>);
 impl Log {
     fn add(&self, via: &'static str, what: What, host: String, port: u16) {
-        self.0.lock().unwrap().push(Event { via, what, host, port });
+        self.0.lock().unwrap().push(Event { at: Instant::now(), via, what, host, port });
     }
 }
 
@@ -379,6 +379,8 @@ struct Env {
     next: u16,
     allowed: HashMap<u16, (String, BTreeSet<String>)>,
     wrong: Vec<String>,
+    /// When each probe was sent, for the record a failed run leaves behind (events.txt).
+    sent: Vec<(u16, Instant)>,
 }
 
 impl Env {
@@ -421,7 +423,7 @@ impl Env {
             "route": { "rules": PROFILES.iter().map(|p| json!({ "inbound": [p.name], "outbound": format!("to-{}", p.name) })).collect::<Vec<_>>() },
         }).to_string()).unwrap();
         let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, home, warp_out, push, device,
-            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![] };
+            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![], sent: vec![] };
         e.allowed.insert(0, ("the WARP endpoint's name".into(), ["dns:home".to_string()].into()));
         config::save_sing_box(&e.paths, &e.state, &e.ports).unwrap();
         e.fakes.push(dns_port(e.home, "home", e.log.clone()));
@@ -490,6 +492,7 @@ impl Env {
     fn probe(&mut self, what: String, allowed: &[&str]) -> u16 {
         let n = self.next;
         self.next += 1;
+        self.sent.push((n, Instant::now()));
         self.allowed.insert(n, (what, allowed.iter().map(|s| s.to_string()).collect()));
         n
     }
@@ -527,7 +530,7 @@ impl Env {
         for (kind, t, want) in [("pub", A, true), ("pub", AAAA, true), ("pub", HTTPS, true), ("pub", TXT, false)] {
             let n = self.probe(format!("{at}: DNS packet, type {t}"), &[p.dns]);
             let name = format!("{kind}-{n}.example.net");
-            let r = udp_probe(port, &[(public4(n).to_string(), 53, query(&name, t))]).pop().flatten();
+            let r = udp_ask(port, (public4(n).to_string(), 53, query(&name, t)), TRIES);
             let ok = r.as_ref().is_some_and(|r| r.len() > 12 && (!want || r[3] & 15 == 0) && (t > 28 || t == TXT || has_answer(r, n)));
             self.expect(n, ok.then(|| "answered".into()), Some("answered"));
         }
@@ -538,18 +541,18 @@ impl Env {
         let r = tcp_exchange(port, &public4(n).to_string(), 53, &framed);
         self.expect(n, r.filter(|r| r.len() > 14 && has_answer(&r[2..], n)).map(|_| "answered".into()), Some("answered"));
         let n = self.probe(format!("{at}: DNS packet to a private resolver on another port"), &[p.dns]);
-        let r = udp_probe(port, &[("172.19.0.2".into(), 5353, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        let r = udp_ask(port, ("172.19.0.2".into(), 5353, query(&format!("pub-{n}.example.net"), A)), TRIES);
         self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
 
         let n = self.probe(format!("{at}: DNS packet to an IPv6 resolver"), &[p.dns]);
-        let r = udp_probe(port, &[(public6(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        let r = udp_ask(port, (public6(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A)), TRIES);
         self.expect(n, r.filter(|r| r.len() > 12 && r.windows(4).any(|w| w == public4(n).octets())).map(|_| "answered".into()), Some("answered"));
 
         // UDP: a datagram, QUIC's port, port 53 with something else in it, IPv6 and a name.
         for (what, host, dport) in [("UDP", "4", 3478), ("UDP on 443", "4", 443), ("not-DNS on 53", "4", 53), ("UDP to IPv6", "6", 443), ("UDP to a name", "pub", 443)] {
             let n = self.probe(format!("{at}: {what}"), &[p.udp.unwrap_or("nothing"), if host == "pub" { p.names } else { "nothing" }]);
             let h = match host { "4" => public4(n).to_string(), "6" => public6(n).to_string(), k => format!("{k}-{n}.example.net") };
-            self.expect(n, text(udp_probe(port, &[(h, dport, quic())]).pop().flatten()), p.udp);
+            self.expect(n, text(udp_ask(port, (h, dport, quic()), p.tries())), p.udp);
         }
         // sing-box routes an association on its first packet: what follows must not leave elsewhere.
         let a = self.probe(format!("{at}: DNS, then other UDP in the same association"), &any);
@@ -614,6 +617,14 @@ impl Env {
         self.wrong.dedup();
         let wrong = std::mem::take(&mut self.wrong);
         let dir = self.dir.clone();
+        if !wrong.is_empty() {
+            let mut t: Vec<(Instant, String)> = ev.iter().map(|e| (e.at, format!("    seen by {}: {:?} {}:{}", e.via, e.what, e.host, e.port))).collect();
+            t.extend(self.sent.iter().map(|(n, at)| (*at, format!("probe {n}: {}", self.allowed[n].0))));
+            t.sort();
+            let start = t[0].0;
+            let text: String = t.iter().map(|(at, l)| format!("{:8} ms {l}\n", at.duration_since(start).as_millis())).collect();
+            let _ = fs::write(join(&dir, "events.txt"), text);
+        }
         drop(self);
         assert!(wrong.is_empty(), "{} of {n} probes went wrong (logs in {dir}):\n  {}", wrong.len(), wrong.join("\n  "));
         let _ = fs::remove_dir_all(dir);
@@ -628,6 +639,10 @@ struct Policy {
     /// Who resolves the names it connects to ("nothing": they go to Tor unresolved).
     names: &'static str,
     names_to_tor: bool,
+}
+
+impl Policy {
+    fn tries(&self) -> usize { if self.udp.is_some() { TRIES } else { 1 } }
 }
 
 /// What each source may use, by the default exit. This table is the promise the README makes.
@@ -684,6 +699,15 @@ fn tcp_exchange(port: u16, host: &str, dport: u16, send: &[u8]) -> Option<Vec<u8
 
 fn tcp_probe(port: u16, host: &str, dport: u16) -> Option<String> {
     text(tcp_exchange(port, host, dport, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+}
+
+/// How often a datagram that should be answered is sent, as a real client does: UDP may lose one,
+/// and sing-box loses a DNS packet now and then in the seconds after its resolver was down.
+const TRIES: usize = 3;
+
+/// One datagram, in an association of its own each time it is sent.
+fn udp_ask(port: u16, send: (String, u16, Vec<u8>), tries: usize) -> Option<Vec<u8>> {
+    (0..tries).find_map(|_| udp_probe(port, std::slice::from_ref(&send)).pop().flatten())
 }
 
 /// Sends datagrams through one association, in order; the answer to each, if one came in time.
@@ -842,10 +866,10 @@ impl Env {
         let n = self.probe(format!("{at}: TCP to IPv6"), &[p.tcp]);
         self.expect(n, tcp_probe(port, &public6(n).to_string(), 443), Some(p.tcp));
         let n = self.probe(format!("{at}: DNS packet"), &[p.dns]);
-        let r = udp_probe(port, &[(public4(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A))]).pop().flatten();
+        let r = udp_ask(port, (public4(n).to_string(), 53, query(&format!("pub-{n}.example.net"), A)), TRIES);
         self.expect(n, r.filter(|r| has_answer(r, n)).map(|_| "answered".into()), Some("answered"));
         let n = self.probe(format!("{at}: UDP"), &[p.udp.unwrap_or("nothing")]);
-        self.expect(n, text(udp_probe(port, &[(public4(n).to_string(), 443, quic())]).pop().flatten()), p.udp);
+        self.expect(n, text(udp_ask(port, (public4(n).to_string(), 443, quic()), p.tries())), p.udp);
     }
     /// The same while this source's exit is down: nothing may get anywhere.
     fn refused(&mut self, src: &'static str, exit: &str, why: &str) {
@@ -906,7 +930,7 @@ fn the_real_tor_resolves_what_a_tor_device_asks() {
             let n = e.probe(format!("{src}: DNS packet, type {t}, through the real Tor"), &[]);
             let q = query(&format!("pub-{n}.example.net"), t);
             let t0 = Instant::now();
-            let r = (0..4).find_map(|_| udp_probe(port, &[(public4(n).to_string(), 53, q.clone())]).pop().flatten());
+            let r = udp_ask(port, (public4(n).to_string(), 53, q), TRIES);
             eprintln!("{src} type {t}: rcode {:?}, {} ms", r.as_ref().map(|r| r[3] & 15), t0.elapsed().as_millis());
             let ok = r.is_some_and(|r| !answer || has_answer(&r, n));
             e.expect(n, ok.then(|| "answered".into()), Some("answered"));
