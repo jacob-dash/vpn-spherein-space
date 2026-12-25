@@ -234,6 +234,10 @@ fn socks_conn(mut c: TcpStream, via: &'static str, udp: bool, tls: Tls, log: Log
     c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
     if host == "1.1.1.1" && port == 443 { return doh(c, via, tls, log, stop); }
     // The made-up proxies are found behind WARP only: seen from another exit they are a leak like any other.
+    if via == "warp" && host == "1.1.1.1" && port == 80 {   // the panel asking whether WARP itself answers
+        let _ = c.read(&mut [0u8; 4096])?;
+        return c.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nip=1.2.3.4\nloc=US\nwarp=on\n");
+    }
     if via == "warp" && host.starts_with("50.0.0.") { return proxy_conn(c, &host, port, tls, log, stop); }
     record(c, via, host, port, log, stop)
 }
@@ -1041,7 +1045,10 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 proxies::remove(&mut e.state, &ids[0]).unwrap();
                 proxies::apply(&mut e.state);
                 e.restart_with_state();
-                for _ in 0..3 { assert!([&ids[1], &ids[2]].iter().any(|i| e.pool.steer(t, true).unwrap() == format!("p-{i}"))); }
+                for _ in 0..3 {
+                    let on = e.pool.steer(t, true).unwrap();
+                    assert!(ids[1..3].iter().any(|i| on == format!("p-{i}")), "{on}");
+                }
                 e.use_pool(t, &good, "fixed");
                 assert_eq!(e.pool.steer(t, false).unwrap(), e.pool.steer(t, true).unwrap());
 
@@ -1066,6 +1073,7 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 e.pool_probe(t, Some(via));
                 e.warp_down();
                 e.pool_down(t, via);
+                assert!(e.try_proxies(&ids[1..3]).is_err());   // that says nothing about the proxies
                 e.warp_up();
                 e.warp_ready();
                 e.pool_probe(t, Some(via));
@@ -1080,7 +1088,7 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 // The proxy that has a name was looked up through WARP. The home resolver only ever sees WARP's own.
                 let asked: Vec<String> = e.log.0.lock().unwrap().iter().filter(|x| x.what == What::Dns && x.host.starts_with("gate-")).map(|x| x.via.to_string()).collect();
                 assert!(!asked.is_empty() && asked.iter().all(|v| v == "warp"), "the proxy's name was looked up by {asked:?}");
-                let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap_or_default();
+                let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap();
                 assert!(["pass-a", "pass-b", "pass-c"].iter().all(|p| !log.contains(p)), "sing-box.log has a proxy's password");
                 e.verdict();
             });
@@ -1178,7 +1186,7 @@ fn tor_accepts_the_generated_torrc() {
 }
 
 impl Env {
-    fn password(&self, t: &config::Task) -> String { self.state["tasks"][t.name].as_str().unwrap().to_string() }
+    fn password(&self, t: &config::Task) -> String { proxies::password(&self.state, t).unwrap() }
 
     /// A name and an address through a task's login: by its exit while that is up, else nowhere.
     fn task_quick(&mut self, t: &config::Task, up: bool) {
@@ -1257,16 +1265,19 @@ impl Env {
     }
     /// The panel's own test of these proxies, noted as it does. Which of them work.
     fn test_proxies(&mut self, ids: &[String]) -> Vec<bool> {
-        let list: Vec<proxies::Proxy> = ids.iter().filter_map(|i| proxies::list(&self.state).into_iter().find(|p| &p.id == i)).collect();
-        let r = crate::probe::test_proxies(&list, self.ports.warp, "http://1.1.1.1/cdn-cgi/trace", &self.paths, &|args| {
-            let c = Command::new(&self.sb).args(args).current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().map_err(|e| e.to_string())?;
-            crate::into_job(job(), &c);
-            Ok(c)
-        });
+        let r = self.try_proxies(ids).unwrap();
         assert!(!std::path::Path::new(&self.paths.proxy_test()).exists());   // it held the passwords
         let mut h = self.pool.health.lock().unwrap();
         for (id, r) in &r { proxies::note(&mut h, id, r, 1); }
         ids.iter().map(|i| r.iter().any(|(id, r)| id == i && r["ok"] == true && r["country"] == "NL")).collect()
+    }
+    fn try_proxies(&self, ids: &[String]) -> Result<Vec<(String, Value)>, String> {
+        let list: Vec<proxies::Proxy> = ids.iter().filter_map(|i| proxies::list(&self.state).into_iter().find(|p| &p.id == i)).collect();
+        crate::probe::test_proxies(&list, self.ports.warp, "http://1.1.1.1/cdn-cgi/trace", &self.paths, &|args| {
+            let c = Command::new(&self.sb).args(args).current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().map_err(|e| e.to_string())?;
+            crate::into_job(job(), &c);
+            Ok(c)
+        })
     }
     /// A task's connections while its pool stands on one proxy (or another exit), or on nothing.
     fn pool_probe(&mut self, t: &config::Task, via: Option<&'static str>) {

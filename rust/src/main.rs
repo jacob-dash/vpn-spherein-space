@@ -879,43 +879,58 @@ fn task_asks(t: &'static config::Task, next: bool) -> (u16, Value) {
 }
 
 /// Tests these proxies (None: all that are switched on) and moves the tasks off the ones that fail.
-/// False when a test was already running.
+/// False when a test was already running, or could tell nothing: then no result changes.
 fn test_proxies(ids: Option<Vec<String>>) -> bool {
     let a = app();
     if a.proxy_testing.swap(true, Ordering::SeqCst) { return false; }
+    let started = lock(&a.procs[0].info).started;
+    let mut told = true;
     let list: Vec<proxies::Proxy> = proxies::list(&lock(&a.state)).into_iter().filter(|p| ids.as_ref().map(|i| i.contains(&p.id)).unwrap_or(p.on)).collect();
     if !list.is_empty() {
         let sb = join(&a.paths.bin, "sing-box.exe");
         let results = probe::test_proxies(&list, a.ports.warp, probe::PROXY_TRACE, &a.paths, &|args| spawn_pinned(&sb, args, &a.paths.data, false).map_err(SpawnError::text));
+        // The proxies are reached through the running sing-box: one that restarted meanwhile proves nothing.
+        let same = { let i = lock(&a.procs[0].info); i.running && i.started == started };
+        let results = match results {
+            Ok(r) if same || r.iter().all(|(_, r)| test_ok(r)) => r,
+            r => { log!("the proxies could not be tested: {}", r.err().unwrap_or_else(|| "sing-box restarted".into())); told = false; Vec::new() }
+        };
         let known: Vec<String> = proxies::list(&lock(&a.state)).into_iter().map(|p| p.id).collect();
         let mut h = lock(&a.proxy_health);
         for (id, r) in &results { proxies::note(&mut h, id, r, now_ms()); }
         h.retain(|id, _| known.contains(id));
         let failed = results.iter().filter(|(_, r)| !test_ok(r)).count();
-        log!("tested {} prox{}: {failed} failed", results.len(), if results.len() == 1 { "y" } else { "ies" });
+        if told { log!("tested {} prox{}: {failed} failed", results.len(), if results.len() == 1 { "y" } else { "ies" }); }
         let text = Value::Object(h.clone()).to_string();
         drop(h);
         let _ = sphere_kit::write_atomic(std::path::Path::new(&a.paths.proxy_health()), text.as_bytes());
         let _ = steer(None, false);
     }
     a.proxy_testing.store(false, Ordering::SeqCst);
-    true
+    told
 }
 
-// Every few seconds: the tasks' selectors (a restarted sing-box starts a pool on "refused"). Every two
-// minutes: does the proxy each task is on still answer? Every half hour all are tested, and the ones that
+// Every few seconds: the tasks' selectors (a restarted sing-box starts a pool on "refused"). In a thread of
+// its own, because a test can take minutes.
+fn proxy_steerer() {
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        if lock(&app().procs[0].info).running { let _ = steer(None, false); }
+    }
+}
+
+// Every two minutes: does the proxy each task is on still answer? Every half hour all are tested, and the ones that
 // failed every five minutes. Without a proxy there is nothing to do.
-fn proxy_keeper() {
+fn proxy_tester() {
     let a = app();
     let (mut all_at, mut failed_at, mut alive_at) = (None::<Instant>, Instant::now(), Instant::now());
     loop {
         std::thread::sleep(Duration::from_secs(3));
         let list = proxies::list(&lock(&a.state));
-        if !lock(&a.procs[0].info).running { continue; }
-        let _ = steer(None, false);
-        if list.is_empty() { continue; }
+        let ready = { let i = lock(&a.procs[0].info); i.running && i.started.elapsed() >= Duration::from_secs(10) };
+        if !ready || list.is_empty() { continue; }
         if all_at.map(|t| t.elapsed() >= Duration::from_secs(30 * 60)).unwrap_or(true) {
-            if test_proxies(None) { (all_at, failed_at) = (Some(Instant::now()), Instant::now()); }
+            if test_proxies(None) { (all_at, failed_at) = (Some(Instant::now()), Instant::now()); } else { std::thread::sleep(Duration::from_secs(30)); }
         } else if failed_at.elapsed() >= RECHECK {
             failed_at = Instant::now();
             let h = lock(&a.proxy_health).clone();
@@ -934,18 +949,40 @@ fn proxy_keeper() {
 /// connection through it drops for a few seconds.
 fn apply_proxies() -> Result<(), Fail> {
     let a = app();
-    change(|st| {
-        proxies::apply(st);
+    // Checked on a copy first: that can take a while on a busy PC, and other changes should not wait for it.
+    let mut st = lock(&a.state).clone();
+    let checked_list = proxies::list(&st);
+    {
+        proxies::apply(&mut st);
         let file = join(&a.paths.data, "sing-box.check.json");
-        let text = config::sing_box_config(st, &a.ports, &a.paths).to_string();
+        let text = config::sing_box_config(&st, &a.ports, &a.paths).to_string();
         let checked = sphere_kit::write_atomic(std::path::Path::new(&file), text.as_bytes()).map_err(|e| e.to_string())
             .and_then(|_| blocklist::run_sing_box(&a.paths, &a.pinned, &["check", "-c", &file]));
         let _ = fs::remove_file(&file);
-        if let Err(e) = checked { log!("sing-box refuses the new proxies: {e}"); return Err(Fail::Bad("sing-box refuses this list; the old one stays")); }
-        config::save_sing_box(&a.paths, st, &a.ports).map_err(|e| Fail::Internal(format!("cannot write sing-box.json: {e}")))
+        if checked.is_err() { log!("sing-box refuses the new proxies"); return Err(Fail::Bad("sing-box refuses this list; the old one stays")); }
+    }
+    change_config(|st| {
+        if proxies::list(st) != checked_list { return Err(Fail::Bad("The list changed meanwhile; apply it again")); }
+        proxies::apply(st);
+        Ok(())
     })?;
     restart_sing_box();
     Ok(())
+}
+
+/// A change that sing-box.json must follow, for the next start of sing-box. If either file cannot be written
+/// neither changes.
+fn change_config(f: impl FnOnce(&mut Map<String, Value>) -> Result<(), Fail>) -> Result<(), Fail> {
+    let a = app();
+    let save = |st: &Map<String, Value>| config::save_sing_box(&a.paths, st, &a.ports).map_err(|e| Fail::Internal(format!("cannot write sing-box.json: {e}")));
+    let mut wrote = false;
+    let r = change(|st| { f(st)?; wrote = true; save(st) });
+    if r.is_err() && wrote {
+        let _one = lock(&a.mutate);
+        let st = lock(&a.state).clone();
+        if save(&st).is_err() { log!("could not put sing-box.json back"); }
+    }
+    r
 }
 
 /// Ends sing-box on purpose; the supervisor starts it again at once with the sing-box.json there is.
@@ -1635,10 +1672,7 @@ fn proxy_change(login: &str, body: &Map<String, Value>) -> Result<Resp, String> 
         }
         "remove-pool" => change(|s| Ok(proxies::remove_pool(s, &id)?)),
         // sing-box.json too: a sing-box that restarts must not start a task on the exit it had before.
-        "task" => change(|s| {
-            proxies::set_task(s, &text("task"), &text("exit"), &text("rotate"), body.get("minutes").and_then(Value::as_u64).unwrap_or(30))?;
-            config::save_sing_box(&app().paths, s, &app().ports).map_err(|e| Fail::Internal(format!("cannot write sing-box.json: {e}")))
-        }),
+        "task" => change_config(|s| Ok(proxies::set_task(s, &text("task"), &text("exit"), &text("rotate"), body.get("minutes").and_then(Value::as_u64).unwrap_or(30))?)),
         _ => return Ok(error(400, "Unknown action")),
     };
     answer(r, || {
@@ -2128,7 +2162,8 @@ fn main() {
         && spawn_thread("supervise-tor", 256 * 1024, move || supervise(1, tor_exe, tor_args, tor_log))
         && spawn_thread("scheduler", 256 * 1024, scheduler)
         && spawn_thread("blocklist", 256 * 1024, blocklist_keeper)
-        && spawn_thread("proxies", 256 * 1024, proxy_keeper)
+        && spawn_thread("proxy-steerer", 256 * 1024, proxy_steerer)
+        && spawn_thread("proxies", 256 * 1024, proxy_tester)
         && spawn_thread("housekeeping", 128 * 1024, housekeeping);
     if !started { log!("could not start the supervisor threads; exiting"); std::process::exit(1); }
     log!("sphere-vpn on http://127.0.0.1:{ui} (WARP device {device}\u{2026}){}", if test { " [test copy]" } else { "" });

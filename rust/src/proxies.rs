@@ -10,7 +10,8 @@
 // rotation, and leaving out a proxy that stopped working.
 //
 // A task on a pool starts on "refused" and goes back to it when no proxy works. It never falls back to
-// WARP, Tor or the home address. The proxies are dialled through WARP, so their seller does not see the
+// WARP, Tor or the home address. Nor does an older exe that is put back: while a task is on a pool its
+// password is under "poolTasks" instead of "tasks", so an exe that knows no pools refuses it. The proxies are dialled through WARP, so their seller does not see the
 // home address, the home network does not see them, and a private address leads nowhere.
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -117,6 +118,17 @@ fn public_host(h: &str) -> Option<String> {
     }
 }
 
+/// %40 and the like in the login of an address.
+fn unescape(t: &str) -> String {
+    let b = t.as_bytes();
+    let (mut o, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let two = (b[i] == b'%').then(|| b.get(i + 1..i + 3)).flatten().and_then(|h| std::str::from_utf8(h).ok()).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
+        match two.and_then(|h| u8::from_str_radix(h, 16).ok()) { Some(c) => { o.push(c); i += 3; } None => { o.push(b[i]); i += 1; } }
+    }
+    String::from_utf8(o).unwrap_or_else(|_| t.to_string())
+}
+
 /// One pasted line: [socks5://|http://]user:pass@host:port, host:port:user:pass or host:port@user:pass.
 fn parse_line(line: &str, kind: &str) -> Result<Proxy, &'static str> {
     const SHAPE: &str = "Each line must be host:port:name:password or name:password@host:port";
@@ -125,7 +137,8 @@ fn parse_line(line: &str, kind: &str) -> Result<Proxy, &'static str> {
         None => (kind, line),
     };
     if kind != "socks5" && kind != "http" { return Err("Only SOCKS5 and HTTP proxies"); }
-    let rest = rest.trim().trim_end_matches('/');
+    let url = line.contains("://");
+    let rest = if url { rest.trim().trim_end_matches('/') } else { rest.trim() };
     // host:port, with an IPv6 address in brackets; what follows is left over.
     let host_port = |t: &str| -> Option<(String, u16, String)> {
         let (h, r) = if t.starts_with('[') { let i = t.find(']')?; (t[..=i].to_string(), t[i + 1..].strip_prefix(':')?) } else { let (h, r) = t.split_once(':')?; (h.to_string(), r) };
@@ -133,16 +146,18 @@ fn parse_line(line: &str, kind: &str) -> Result<Proxy, &'static str> {
         Some((h, p.parse().ok().filter(|p| *p != 0)?, left.to_string()))
     };
     let login = |t: &str| t.split_once(':').map(|(u, p)| (u.to_string(), p.to_string()));
-    let (host, port, (user, pass)) = match rest.rsplit_once('@') {
-        Some((a, b)) => match (host_port(b).filter(|x| x.2.is_empty()), login(a)) {
-            (Some((h, p, _)), Some(l)) => (h, p, l),
-            _ => { let (h, p, _) = host_port(a).filter(|x| x.2.is_empty()).ok_or(SHAPE)?; (h, p, login(b).ok_or(SHAPE)?) }
-        },
-        None => { let (h, p, left) = host_port(rest).ok_or(SHAPE)?; (h, p, login(&left).ok_or(SHAPE)?) }
-    };
+    // A password may hold an "@" or ":", so every form is tried, and the one whose host is one counts.
+    let alone = |t: &str| host_port(t).filter(|x| x.2.is_empty());
+    let forms = [
+        host_port(rest).and_then(|(h, p, left)| Some((h, p, login(&left)?))),
+        rest.rsplit_once('@').and_then(|(a, b)| { let (h, p, _) = alone(b)?; Some((h, p, login(a)?)) }),
+        rest.split_once('@').and_then(|(a, b)| { let (h, p, _) = alone(a)?; Some((h, p, login(b)?)) }),
+    ];
+    if forms.iter().all(Option::is_none) { return Err(SHAPE); }
+    let (host, port, (user, pass)) = forms.into_iter().flatten().find_map(|(h, p, l)| public_host(&h).map(|h| (h, p, l))).ok_or("A proxy must have a public address")?;
+    let (user, pass) = if url { (unescape(&user), unescape(&pass)) } else { (user, pass) };
     let fine = |t: &str| !t.is_empty() && t.len() <= 255 && !t.chars().any(char::is_control);
     if !fine(&user) || !fine(&pass) { return Err("A proxy needs a name and a password"); }
-    let host = public_host(&host).ok_or("A proxy must have a public address")?;
     Ok(Proxy { id: hex(&rand_bytes(5)), label: String::new(), kind: kind.into(), host, port, user, pass, on: true })
 }
 
@@ -256,8 +271,22 @@ pub fn task_use(s: &State, t: &Task) -> Use {
     Use { exit, rotate }
 }
 
+/// Where a task's password is kept: see the top of this file.
+fn password_key(s: &State, t: &Task) -> &'static str { if matches!(task_use(s, t).exit, Exit::Pool(_)) { "poolTasks" } else { "tasks" } }
+pub fn password(s: &State, t: &Task) -> Option<String> {
+    s.get(password_key(s, t)).and_then(|x| x.get(t.name)).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string)
+}
+pub fn set_password(s: &mut State, t: &Task, pass: String) {
+    let key = password_key(s, t);
+    for k in ["tasks", "poolTasks"] {
+        if !matches!(s.get(k), Some(Value::Object(_))) { s.insert(k.into(), json!({})); }
+        if let Some(Value::Object(m)) = s.get_mut(k) { if k == key { m.insert(t.name.into(), pass.clone().into()); } else { m.remove(t.name); } }
+    }
+}
+
 pub fn set_task(s: &mut State, name: &str, exit: &str, rotate: &str, minutes: u64) -> Result<(), &'static str> {
-    if !TASKS.iter().any(|t| t.name == name) { return Err("Unknown task"); }
+    let t = TASKS.iter().find(|t| t.name == name).ok_or("Unknown task")?;
+    let pass = password(s, t);
     match exit.strip_prefix("pool:") {
         Some(p) if pools(s).iter().any(|x| x.id == p) => {}
         None if exit == "warp" || exit == "tor" => {}
@@ -267,6 +296,7 @@ pub fn set_task(s: &mut State, name: &str, exit: &str, rotate: &str, minutes: u6
     if rotate == "minutes" && !(1..=1440).contains(&minutes) { return Err("Rotate every 1 to 1440 minutes"); }
     if !matches!(s.get("taskUse"), Some(Value::Object(_))) { s.insert("taskUse".into(), json!({})); }
     s["taskUse"][name] = json!({ "exit": exit, "rotate": rotate, "minutes": minutes });
+    if let Some(p) = pass { set_password(s, t, p); }
     Ok(())
 }
 
@@ -310,27 +340,36 @@ fn next_after(order: &[String], usable: &[String], cur: &str) -> Option<String> 
 
 /// Where each task's selector stands, since when, and the last proxy it was on.
 #[derive(Default)]
-pub struct Slot { pub on: String, pub since: u64, last: String }
+pub struct Slot {
+    pub on: String,
+    pub since: u64,
+    last: String,
+    /// The outbounds the open connections were last held to, and how often.
+    held: (Vec<String>, u8),
+}
 pub type Slots = HashMap<&'static str, Slot>;
 
 /// Puts a task's selector where it belongs: called every few seconds, when a setting changed, and with
-/// `next` when the task starts a job. Connections still open on a way the task may no longer use are
-/// closed; after an ordinary rotation they finish where they are. Returns the outbound now in use.
+/// `next` when the task starts a job. Connections open on a way the task may no longer use are closed,
+/// however long ago it left that way; after an ordinary rotation they finish where they are. Returns the outbound now in use.
 pub fn steer(api: crate::Api, s: &State, h: &Health, slots: &mut Slots, t: &Task, now_ms: u64, next: bool) -> Result<String, String> {
     let sel = selector(t);
     let now = api("GET", &format!("/proxies/{sel}"), None)?.and_then(|v| v.get("now").and_then(Value::as_str).map(str::to_string)).ok_or("no answer about the task's selector")?;
     let slot = slots.entry(t.name).or_default();
     if slot.on != now { (slot.on, slot.since) = (now.clone(), now_ms); }
     let u = task_use(s, t);
-    let (want, still_good) = match &u.exit {
-        Exit::Fixed(e) => (e.clone(), now == *e),
+    let (want, may) = match &u.exit {
+        Exit::Fixed(e) => (e.clone(), vec![e.clone()]),
         Exit::Pool(p) => {
             let order: Vec<String> = pools(s).into_iter().find(|x| &x.id == p).map(|x| x.proxies.iter().map(|i| format!("p-{i}")).collect()).unwrap_or_default();
             let ok = usable(s, h, p);
             let good = ok.contains(&now);
             let due = match u.rotate { Rotate::Never => false, Rotate::Job => next, Rotate::Minutes(m) => now_ms.saturating_sub(slot.since) >= m * 60_000 };
             let from = if now.starts_with("p-") { &now } else { &slot.last };
-            (if good && !due { now.clone() } else { next_after(&order, &ok, from).unwrap_or_else(|| REFUSED.into()) }, good)
+            let want = if good && !due { now.clone() }
+                else if now == REFUSED && !next && ok.contains(&slot.last) { slot.last.clone() }   // sing-box restarted: back to where it was
+                else { next_after(&order, &ok, from).unwrap_or_else(|| REFUSED.into()) };
+            (want, ok)
         }
     };
     if want.starts_with("p-") { slot.last = want.clone(); }
@@ -340,19 +379,23 @@ pub fn steer(api: crate::Api, s: &State, h: &Health, slots: &mut Slots, t: &Task
     } else if u.rotate != Rotate::Never && matches!(u.rotate, Rotate::Minutes(m) if now_ms.saturating_sub(slot.since) >= m * 60_000) {
         slot.since = now_ms;   // a pool of one: its turn starts again
     }
-    if !still_good { close_others(api, &sel, &want)?; }
+    // Twice, for a connection that was being opened during the first; and again until it has worked.
+    if slot.held.0 != may { slot.held = (may, 0); }
+    if slot.held.1 < 2 && close_others(api, &sel, &slot.held.0) { slot.held.1 += 1; }
     Ok(want)
 }
 
-/// Ends the connections that left through this selector by another outbound than `keep`.
-fn close_others(api: crate::Api, sel: &str, keep: &str) -> Result<(), String> {
-    let c = api("GET", "/connections", None)?.unwrap_or(Value::Null);
+/// Ends the connections that left through this selector by an outbound that is not in `keep`. False when
+/// some may be left.
+fn close_others(api: crate::Api, sel: &str, keep: &[String]) -> bool {
+    let Ok(Some(c)) = api("GET", "/connections", None) else { return false };
+    let mut all = true;
     for x in c.get("connections").and_then(Value::as_array).into_iter().flatten() {
         let chain: Vec<&str> = x.get("chains").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let Some(id) = x.get("id").and_then(Value::as_str).filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) else { continue };
-        if chain.contains(&sel) && chain.first() != Some(&keep) { api("DELETE", &format!("/connections/{id}"), None)?; }
+        if chain.contains(&sel) && !chain.first().is_some_and(|c| keep.iter().any(|k| k == c)) { all &= api("DELETE", &format!("/connections/{id}"), None).is_ok(); }
     }
-    Ok(())
+    all
 }
 
 /// Asks sing-box to send one small request through a proxy.
@@ -481,10 +524,16 @@ mod tests {
     #[test]
     fn lines_are_read_in_the_forms_sellers_use() {
         for (line, kind, host) in [("8.8.8.8:1080:me:pa:ss", "socks5", "8.8.8.8"), ("me:pa:ss@8.8.8.8:1080", "socks5", "8.8.8.8"), ("http://me:pa:ss@Gate.Seller.com:1080/", "http", "gate.seller.com"),
-            ("8.8.8.8:1080@me:pa:ss", "socks5", "8.8.8.8"), ("socks5h://me:pa:ss@[2606:4700::1]:1080", "socks5", "2606:4700::1"), ("[2606:4700::1]:1080:me:pa:ss", "socks5", "2606:4700::1")] {
+            ("8.8.8.8:1080@me:pa:ss", "socks5", "8.8.8.8"), ("socks5h://me:pa:ss@[2606:4700::1]:1080", "socks5", "2606:4700::1"), ("[2606:4700::1]:1080:me:pa:ss", "socks5", "2606:4700::1"), ("http://me:p%61:s%73@8.8.8.8:1080", "http", "8.8.8.8")] {
             let p = parse_line(line, "socks5").unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!((p.kind.as_str(), p.host.as_str(), p.port, p.user.as_str(), p.pass.as_str()), (kind, host, 1080, "me", "pa:ss"), "{line}");
         }
+        // Passwords with the separators in them.
+        for (line, pass) in [("8.8.8.8:1080:me:p@ss/", "p@ss/"), ("me:p@ss@8.8.8.8:1080", "p@ss"), ("8.8.8.8:1080@me:1234", "1234"), ("me:1234@8.8.8.8:1080", "1234"), ("8.8.8.8:1080:me:50%41", "50%41")] {
+            let p = parse_line(line, "socks5").unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!((p.host.as_str(), p.port, p.user.as_str(), p.pass.as_str()), ("8.8.8.8", 1080, "me", pass), "{line}");
+        }
+        assert!(parse_line("10.0.0.1:1080:me:x", "socks5").unwrap_err().contains("public"));
         for bad in ["8.8.8.8", "8.8.8.8:1080", "8.8.8.8:0:a:b", "8.8.8.8:99999:a:b", "8.8.8.8:80:a:", ":@8.8.8.8:80", "https://a:b@8.8.8.8:80", "ss://a:b@8.8.8.8:80"] { assert!(parse_line(bad, "socks5").is_err(), "{bad}"); }
     }
 
@@ -523,12 +572,19 @@ mod tests {
         let (mut s, _, _, pool) = with(2);
         let sel = |s: &State| outbounds(s).into_iter().find(|o| o["tag"] == selector(T)).unwrap();
         assert_eq!(sel(&s)["default"], "warp");
+        set_password(&mut s, T, "pw".into());
+        assert_eq!(s["tasks"][T.name], "pw");
         set_task(&mut s, T.name, &format!("pool:{pool}"), "job", 30).unwrap();
+        // An exe that knows no pools looks here, and must not find the login it would send by WARP.
+        assert!(s["tasks"].get(T.name).is_none());
+        assert_eq!(password(&s, T).unwrap(), "pw");
+        assert!(outbounds(&s).iter().filter(|o| o["tag"].as_str().unwrap().starts_with("p-")).all(|o| o["detour"] == "warp"));
         assert_eq!(sel(&s)["default"], REFUSED);
         assert_eq!(sel(&s)["outbounds"].as_array().unwrap().len(), 5);
         assert!(remove_pool(&mut s, &pool).is_err());
         set_task(&mut s, T.name, "tor", "fixed", 30).unwrap();
         assert_eq!(sel(&s)["default"], "tor");
+        assert_eq!((password(&s, T).unwrap().as_str(), &s["tasks"][T.name]), ("pw", &json!("pw")));
         remove_pool(&mut s, &pool).unwrap();
         assert!(set_task(&mut s, T.name, &format!("pool:{pool}"), "job", 30).is_err());
         assert!(set_task(&mut s, T.name, "direct", "fixed", 30).is_err() && set_task(&mut s, "x", "warp", "fixed", 30).is_err());
@@ -538,11 +594,12 @@ mod tests {
     }
 
     /// A sing-box with one selector and one open connection per proxy.
-    struct Fake { now: Mutex<String>, closed: Mutex<Vec<String>>, ids: Vec<String> }
+    struct Fake { now: Mutex<String>, closed: Mutex<Vec<String>>, ids: Vec<String>, down: std::sync::atomic::AtomicBool }
     impl Fake {
         fn api(&self, m: &str, p: &str, b: Option<Value>) -> Result<Option<Value>, String> {
             match m {
                 "PUT" => { *self.now.lock().unwrap() = b.unwrap()["name"].as_str().unwrap().into(); Ok(None) }
+                "DELETE" if self.down.load(Ordering::SeqCst) => Err("timeout".into()),
                 "DELETE" => { self.closed.lock().unwrap().push(p.rsplit('/').next().unwrap().into()); Ok(None) }
                 _ if p == "/connections" => Ok(Some(json!({ "connections": self.ids.iter().map(|i| json!({ "id": i, "chains": [format!("p-{i}"), selector(T)] })).collect::<Vec<_>>() }))),
                 _ => Ok(Some(json!({ "now": *self.now.lock().unwrap() }))),
@@ -553,13 +610,13 @@ mod tests {
     #[test]
     fn proxies_take_turns_and_a_dead_one_is_left_out() {
         let (mut s, mut h, ids, pool) = with(3);
-        let f = Fake { now: Mutex::new(REFUSED.into()), closed: Mutex::default(), ids: ids.clone() };
+        let f = Fake { now: Mutex::new(REFUSED.into()), closed: Mutex::default(), ids: ids.clone(), down: Default::default() };
         let tag = |i: usize| format!("p-{}", ids[i]);
         let mut slots = Slots::new();
         let mut go = |s: &State, h: &Health, at: u64, next: bool| steer(&|m, p, b| f.api(m, p, b), s, h, &mut slots, T, at, next).unwrap();
         let closed = || std::mem::take(&mut *f.closed.lock().unwrap());
         set_task(&mut s, T.name, &format!("pool:{pool}"), "job", 30).unwrap();
-        assert_eq!(go(&s, &h, 0, false), tag(0));
+        assert_eq!([go(&s, &h, 0, false), go(&s, &h, 0, false)], [tag(0), tag(0)]);
         closed();
         // A new one for each job, and only then. Open connections finish.
         assert_eq!([go(&s, &h, 1, false), go(&s, &h, 2, true), go(&s, &h, 3, true), go(&s, &h, 4, true)], [tag(0), tag(1), tag(2), tag(0)]);
@@ -586,10 +643,27 @@ mod tests {
         // A restarted sing-box is on "refused" again.
         *f.now.lock().unwrap() = REFUSED.into();
         assert!(go(&s, &h, 242_000, false).starts_with("p-"));
-        // Another exit for the task: what was open through a proxy ends.
+        // And goes back to the proxy it was on.
+        set_task(&mut s, T.name, &format!("pool:{pool}"), "fixed", 2).unwrap();
+        let on = go(&s, &h, 242_100, false);
+        *f.now.lock().unwrap() = REFUSED.into();
+        assert_eq!(go(&s, &h, 242_200, false), on);
+        // One that fails while the task is on another still loses what is open through it.
+        go(&s, &h, 242_300, false);
+        closed();
+        let other = ids[..2].iter().find(|i| format!("p-{i}") != on).unwrap();
+        note(&mut h, other, &json!({ "ok": false }), 12);
+        assert_eq!(go(&s, &h, 242_400, false), on);
+        assert!(closed().contains(other));
+        // Another exit for the task: what was open through a proxy ends, also when that fails at first.
+        go(&s, &h, 242_500, false);
         closed();
         set_task(&mut s, T.name, "warp", "fixed", 30).unwrap();
-        assert_eq!(go(&s, &h, 243_000, false), "warp");
+        f.down.store(true, Ordering::SeqCst);
+        for at in 0..5 { assert_eq!(go(&s, &h, 243_000 + at, false), "warp"); }
+        assert!(closed().is_empty());
+        f.down.store(false, Ordering::SeqCst);
+        go(&s, &h, 244_000, false);
         assert_eq!(closed().len(), 3);
     }
 }

@@ -330,13 +330,26 @@ for (const b of document.querySelectorAll('.seg button')) {
 // proxy's name or password back.
 let px = null;
 let pxOpen = false;
-async function loadProxies() {
+let pxNone = false;
+async function loadProxies(own) {
   const r = await fetch('/api/proxies', { cache: 'no-store' });
+  if (r.status === 404) { pxNone = true; $('proxies-panel').hidden = true; return; }   // an older server
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  px = await r.json();
-  drawProxies();
+  const j = await r.json();
+  if (pxActs) return;
+  px = j;
+  drawProxies(own);
 }
-const pxAct = (body, ok) => act(() => post('/api/proxies', body), ok).then((done) => { loadProxies().catch(() => {}); return done; });
+// What the page itself changed is drawn at once, by the last of several quick changes; a redraw in between
+// would undo what was just clicked.
+let pxActs = 0;
+async function pxAct(body, ok) {
+  pxActs++;
+  const done = await act(() => post('/api/proxies', body), ok);
+  pxActs--;
+  if (!pxActs) { pxDrawn = ''; await loadProxies(true).catch(() => {}); }
+  return done;
+}
 function proxyRow(p) {
   const t = p.test;
   const state = !p.on ? '' : !t ? '' : t.ok ? 'up' : 'down';
@@ -358,26 +371,26 @@ function proxyRow(p) {
 }
 function poolBox(p) {
   const save = (name, proxies) => pxAct({ action: 'pool', id: p.id, name, proxies });
+  // From the boxes as they are now, not as they were drawn: several may be ticked in a row.
+  const checks = px.list.map((x) => el('input', { type: 'checkbox', checked: p.proxies.includes(x.id), value: x.id, 'data-k': `${p.id}/${x.id}` }));
+  const chosen = () => checks.filter((c) => c.checked).map((c) => c.value);
+  for (const c of checks) c.addEventListener('change', () => save(p.name, chosen()));
   return el('div', { class: 'px-box' },
     el('div', { class: 'top' }, el('b', { text: p.name }),
-      iconBtn('edit', `Rename ${p.name}`, () => { const name = prompt('Pool name', p.name); if (name && name.trim() && name !== p.name) save(name, p.proxies); }),
+      iconBtn('edit', `Rename ${p.name}`, () => { const name = prompt('Pool name', p.name); if (name && name.trim() && name !== p.name) save(name, chosen()); }),
       iconBtn('remove', `Remove ${p.name}`, () => { if (confirm(`Remove the pool ${p.name}?`)) pxAct({ action: 'remove-pool', id: p.id }); }, { cls: 'danger' })),
-    px.list.length ? el('div', { class: 'checks' }, ...px.list.map((x) => {
-      const c = el('input', { type: 'checkbox', checked: p.proxies.includes(x.id) });
-      c.addEventListener('change', () => save(p.name, px.list.map((y) => y.id).filter((id) => (id === x.id ? c.checked : p.proxies.includes(id)))));
-      return el('label', {}, c, x.label);
-    })) : el('p', { class: 'hint', text: 'No proxies yet' }));
+    px.list.length ? el('div', { class: 'checks' }, ...px.list.map((x, i) => el('label', {}, checks[i], x.label))) : el('p', { class: 'hint', text: 'No proxies yet' }));
 }
 function taskBox(t) {
   const pool = t.exit.startsWith('pool:');
-  const save = (more) => pxAct({ action: 'task', task: t.name, exit: t.exit, rotate: t.rotate, minutes: t.minutes, ...more }, 'Saved');
+  const save = (more) => { Object.assign(t, more); pxAct({ action: 'task', task: t.name, exit: t.exit, rotate: t.rotate, minutes: t.minutes }, 'Saved'); };
   const pick = (label, value, options, onpick) => {
-    const s = el('select', { 'aria-label': `${label} for ${t.name}` }, ...options.map(([v, text]) => el('option', { value: v, text })));
+    const s = el('select', { 'aria-label': `${label} for ${t.name}`, 'data-k': `${t.name}/${label}` }, ...options.map(([v, text]) => el('option', { value: v, text })));
     s.value = value;
     s.addEventListener('change', () => onpick(s.value));
     return s;
   };
-  const min = el('input', { type: 'number', min: '1', max: '1440', value: t.minutes, 'aria-label': 'Minutes' });
+  const min = el('input', { type: 'number', min: '1', max: '1440', value: t.minutes, 'aria-label': 'Minutes', 'data-k': `${t.name}/minutes` });
   min.addEventListener('change', () => save({ minutes: Number(min.value) }));
   const now = !t.now ? 'Nothing used yet' : t.now === 'refused' ? 'No proxy works: refused' : EXITS[t.now] && !pool ? `Leaves by ${EXITS[t.now].short}` : `On ${t.now}, which last worked ${ago(t.lastOk)}`;
   return el('div', { class: 'px-box' },
@@ -389,13 +402,14 @@ function taskBox(t) {
     el('p', { class: 'hint', text: now }));
 }
 let pxDrawn = '';
-function drawProxies() {
+function drawProxies(own) {
   const on = px.list.filter((p) => p.on);
   const failing = on.filter((p) => p.test && !p.test.ok).length;
   $('proxies-sub').textContent = px.list.length ? [`${on.length} in use`, failing ? `${failing} failing` : null, px.pending ? 'changes to apply' : null].filter(Boolean).join(' · ') : 'None';
   // Not while something in it has the focus: a redraw would take it away.
   const key = JSON.stringify([px, Math.floor(Date.now() / 60000)]);
-  if (key === pxDrawn || ['SELECT', 'INPUT'].includes(document.activeElement?.tagName) && document.activeElement.closest('.px-box') && !busy) return;
+  const focus = document.activeElement?.closest('.px-box') ? document.activeElement.dataset.k : null;
+  if (key === pxDrawn || (focus && !own)) return;
   pxDrawn = key;
   $('px-pending').hidden = !px.pending;
   $('px-test').disabled = px.testing || !on.length;
@@ -403,6 +417,7 @@ function drawProxies() {
   $('px-list').replaceChildren(...(px.list.length ? px.list.map(proxyRow) : [el('p', { class: 'hint', text: 'No proxies yet' })]));
   $('px-pools').replaceChildren(...px.pools.map(poolBox));
   $('px-tasks').replaceChildren(...px.tasks.map(taskBox));
+  if (focus) document.querySelector(`[data-k="${CSS.escape(focus)}"]`)?.focus();
 }
 $('px-test').append(icon('test'));
 $('px-test').addEventListener('click', () => pxAct({ action: 'test' }, 'Testing every proxy…'));
@@ -516,7 +531,7 @@ function render(s) {
   }
   settings(s);
   details(s);
-  if ((pxOpen || !px) && !busy) loadProxies().catch(() => {});
+  if ((pxOpen || !px) && !pxNone && !busy) loadProxies().catch(() => {});
   // History: when a test run ends, and every 10 minutes.
   if ((wasTesting && !s.testing) || Date.now() - historyAt > 6e5) loadHistory().catch(() => {});
   wasTesting = s.testing;
