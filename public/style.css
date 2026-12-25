@@ -153,6 +153,27 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .details[open] .settings { margin-top: 14px; }
 
+/* proxies, pools and tasks */
+.detail-grid.proxies { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.px-pending { grid-column: 1 / -1; display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 12px; border-radius: 7px; background: var(--raised); border: 1px solid color-mix(in srgb, var(--degraded) 50%, transparent); }
+.px-pending[hidden] { display: none; }
+.px-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.px-head h3 { margin: 0; }
+.px-head .icon-btn { width: 28px; height: 28px; }
+.px-add { display: grid; gap: 10px; margin-top: 12px; }
+.px-add input { flex: 1 1 120px; }
+.px-pools { display: grid; gap: 8px; margin-bottom: 10px; }
+.px-box { background: var(--raised); border-radius: 7px; padding: 10px 12px; display: grid; gap: 8px; min-width: 0; }
+.px-box .top { display: flex; align-items: center; gap: 8px; }
+.px-box .top b { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.px-box .icon-btn { width: 28px; height: 28px; }
+.px-box .checks { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.px-box .checks label { display: inline-flex; align-items: center; gap: 6px; font-size: .9em; color: var(--ink2); cursor: pointer; }
+.px-box select, .px-box input[type="number"] { background: var(--panel); }
+.px-box input[type="number"] { width: 76px; }
+.px-tasks-head { margin-top: 18px; }
+.profile.off .name { color: var(--muted); }
+
 /* history: small multiples, one exit per chart */
 .seg { display: inline-flex; border: 1px solid var(--ring); border-radius: 6px; overflow: hidden; }
 .seg button { font: inherit; font-size: .86em; background: none; border: 0; color: var(--muted); padding: 4px 10px; cursor: pointer; }
@@ -210,7 +231,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
 /* narrower screens */
 @media (max-width: 900px) {
   .columns { grid-template-columns: minmax(0, 1fr); }
-  .detail-grid, .settings { grid-template-columns: minmax(0, 1fr); }
+  .detail-grid, .detail-grid.proxies, .settings { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }

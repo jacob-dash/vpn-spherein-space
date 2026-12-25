@@ -4,6 +4,7 @@
 //   device sing-box --VLESS--> the generated config --+-- WARP: a second sing-box as the WireGuard peer --> recorder "warp"
 //   (one SOCKS port per profile)                      +-- Tor: a fake SOCKS port and DNSPort -----------> recorder "tor", "tor-dns"
 //   the task port 2084 ----------------------------->+
+//     (on a pool: made-up proxies, reached through the fake WARP) --------------------------> recorder "proxy-a", "-b", "-c"
 //   local proxies 2080-2083 ------------------------->+-- Direct: a fake SOCKS outbound ----------------> recorder "direct"
 //                                                     `-- this PC's own resolver: a fake --------------> recorder "home"
 //
@@ -14,7 +15,7 @@
 // Every probe has its own number, carried in the address, port or name it asks for, so a late or
 // indirect leak is still matched to the probe that caused it. The verdict comes at the end, from
 // everything the recorders saw.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -29,6 +30,7 @@ use serde_json::{json, Map, Value};
 use crate::blocklist;
 use crate::config::{self, internal_users, join, Paths, Ports};
 use crate::probe::NO_WINDOW;
+use crate::proxies;
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const WARP_V4: &str = "172.16.0.2";
@@ -79,6 +81,7 @@ fn zone(name: &str) -> Vec<IpAddr> {
         "pub" => return vec![public4(n).into(), public6(n).into()],
         "six" => return vec![public6(n).into()],
         "mix" => return vec![public4(n).into(), LOCAL.into()],
+        "gate" => vec!["50.0.0.3"],
         "lo4" => vec!["127.0.0.1"],
         "lan" => vec!["192.168.1.1"],
         "cgn" => vec!["100.64.0.1"],
@@ -116,7 +119,7 @@ enum What { Tcp, Udp, Dns }
 struct Event { at: Instant, via: &'static str, what: What, host: String, port: u16 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<Event>>>);
+struct Log(Arc<Mutex<Vec<Event>>>, /* the made-up proxies that are dead */ Arc<Mutex<HashSet<&'static str>>>);
 impl Log {
     fn add(&self, via: &'static str, what: What, host: String, port: u16) {
         self.0.lock().unwrap().push(Event { at: Instant::now(), via, what, host, port });
@@ -230,6 +233,12 @@ fn socks_conn(mut c: TcpStream, via: &'static str, udp: bool, tls: Tls, log: Log
     }
     c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
     if host == "1.1.1.1" && port == 443 { return doh(c, via, tls, log, stop); }
+    // The made-up proxies are found behind WARP only: seen from another exit they are a leak like any other.
+    if via == "warp" && host.starts_with("50.0.0.") { return proxy_conn(c, &host, port, tls, log, stop); }
+    record(c, via, host, port, log, stop)
+}
+
+fn record(mut c: TcpStream, via: &'static str, host: String, port: u16, log: Log, stop: Arc<AtomicBool>) -> std::io::Result<()> {
     log.add(via, What::Tcp, host, port);
     let mut b = [0u8; 2048];
     while !stop.load(Ordering::SeqCst) {
@@ -237,6 +246,56 @@ fn socks_conn(mut c: TcpStream, via: &'static str, udp: bool, tls: Tls, log: Log
         c.write_all(format!("VIA {via}").as_bytes())?;
     }
     Ok(())
+}
+
+/// The made-up proxies: (name, address, port, HTTP instead of SOCKS5, password; the name is "me").
+const PROXIES: [(&str, &str, u16, bool, &str); 3] = [("proxy-a", "50.0.0.1", 1080, false, "pass-a"), ("proxy-b", "50.0.0.2", 8080, true, "pass-b"), ("proxy-c", "50.0.0.3", 1080, false, "pass-c")];
+
+fn proxy_conn(mut c: TcpStream, host: &str, port: u16, tls: Tls, log: Log, stop: Arc<AtomicBool>) -> std::io::Result<()> {
+    use base64::Engine;
+    let Some(&(name, _, _, http, pass)) = PROXIES.iter().find(|p| p.1 == host && p.2 == port) else { return Ok(()) };
+    if log.1.lock().unwrap().contains(name) { return Ok(()); }
+    let (host, port) = if http {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") { c.read_exact(&mut b)?; head.push(b[0]); }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let login = format!("basic {}", base64::engine::general_purpose::STANDARD.encode(format!("me:{pass}")));
+        let fine = head.lines().any(|l| l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("proxy-authorization") && v.trim().replacen("Basic", "basic", 1) == login));
+        let to = head.strip_prefix("CONNECT ").and_then(|h| h.split(' ').next()).and_then(|h| h.rsplit_once(':')).map(|(h, p)| (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(0)));
+        let (true, Some(to)) = (fine, to) else { return c.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n") };
+        c.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+        to
+    } else {
+        let some = |c: &mut TcpStream| -> std::io::Result<Vec<u8>> { let mut n = [0u8; 1]; c.read_exact(&mut n)?; let mut b = vec![0u8; n[0] as usize]; c.read_exact(&mut b)?; Ok(b) };
+        c.read_exact(&mut [0u8; 1])?;
+        if !some(&mut c)?.contains(&2) { return c.write_all(&[5, 255]); }
+        c.write_all(&[5, 2])?;
+        c.read_exact(&mut [0u8; 1])?;
+        let login = (some(&mut c)?, some(&mut c)?);
+        if login != (b"me".to_vec(), pass.as_bytes().to_vec()) { return c.write_all(&[1, 1]); }
+        c.write_all(&[1, 0])?;
+        let mut r = [0u8; 3];
+        c.read_exact(&mut r)?;
+        let to = read_addr(&mut c)?;
+        if r[1] != 1 { return c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]); }
+        c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+        to
+    };
+    // The page the panel tests a proxy with: over TLS for sing-box's own check, plain for the full test.
+    let trace = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nip={host}\nloc=NL\ncolo=AMS\nwarp=off\ntag={name}\n");
+    let mut b = [0u8; 4096];
+    match (host.as_str(), port) {
+        ("1.1.1.1", 443) => {
+            let mut t = rustls::ServerConnection::new(tls).map_err(std::io::Error::other)?;
+            let mut s = rustls::Stream::new(&mut t, &mut c);
+            let _ = s.read(&mut b)?;
+            s.write_all(trace.as_bytes())?;
+            s.flush()
+        }
+        ("1.1.1.1", 80) => { let _ = c.read(&mut b)?; c.write_all(trace.as_bytes()) }
+        _ => record(c, name, host, port, log, stop),
+    }
 }
 
 fn doh(mut c: TcpStream, via: &'static str, tls: Tls, log: Log, stop: Arc<AtomicBool>) -> std::io::Result<()> {
@@ -392,6 +451,20 @@ struct Env {
     sent: Vec<(u16, Instant)>,
     /// What the blocklist refused, as the panel counts it.
     blocked: Arc<AtomicU64>,
+    pool: Arc<PoolSide>,
+}
+
+/// The panel's side of the pools: its settings, test results and where the task stands.
+struct PoolSide { api: u16, secret: String, state: Mutex<Map<String, Value>>, health: Mutex<proxies::Health>, slots: Mutex<proxies::Slots> }
+impl PoolSide {
+    fn api(&self, method: &str, path: &str, body: Option<Value>) -> Result<Option<Value>, String> {
+        let (status, b) = crate::http_local(self.api, method, path, &self.secret, body.map(|b| b.to_string()).as_deref())?;
+        if !(200..300).contains(&status) { return Err(format!("{method} {path}: {status}")); }
+        Ok(serde_json::from_slice(&b).ok())
+    }
+    fn steer(&self, t: &'static config::Task, next: bool) -> Result<String, String> {
+        proxies::steer(&|m, p, b| self.api(m, p, b), &self.state.lock().unwrap().clone(), &self.health.lock().unwrap(), &mut self.slots.lock().unwrap(), t, 1, next)
+    }
 }
 
 impl Env {
@@ -401,7 +474,7 @@ impl Env {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let dir = d.to_string_lossy().into_owned();
-        let mut ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port(), blocked: 0 };
+        let mut ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port(), blocked: 0, control: 0 };
         let paths = Paths { data: dir.clone(), bin: bin(), root: String::new() };
         let counter = blocklist::Counter::start(0, &ports.fixed()).unwrap();
         ports.blocked = counter.port;
@@ -418,6 +491,14 @@ impl Env {
         fs::write(paths.state(), Value::Object(state).to_string()).unwrap();
         let mut state = config::load_state(&paths).unwrap();
         state.insert("exit".into(), exit.into());
+        let pool = Arc::new(PoolSide { api: ports.api, secret: state["apiSecret"].as_str().unwrap().into(), state: Mutex::default(), health: Mutex::default(), slots: Mutex::default() });
+        let side = pool.clone();
+        let control = proxies::Control::start(Arc::new(move |t, next| match side.steer(t, next) {
+            Ok(on) => proxies::told(&side.state.lock().unwrap(), &on),
+            Err(e) => (503, json!({ "error": e })),
+        }), &ports.fixed()).unwrap();
+        ports.control = control.port;
+        state.insert("controlSecret".into(), control.secret.into());
         fs::write(join(&dir, "warp.json"), json!({
             "log": { "level": "warn" },
             "endpoints": [{ "type": "wireguard", "tag": "wg", "system": false, "mtu": 1280, "address": ["10.200.0.1/32", "fd00:200::1/128"],
@@ -436,7 +517,7 @@ impl Env {
             "route": { "rules": internal_users().map(|u| json!({ "inbound": [u], "outbound": format!("to-{u}") })).collect::<Vec<_>>() },
         }).to_string()).unwrap();
         let mut e = Env { dir, sb, paths, ports, state, log: Log::default(), tls: Arc::new(tls), ca: cert.cert.pem(), direct, home, warp_out, push, device,
-            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![], sent: vec![], blocked: counter.blocked };
+            fakes: vec![], tor: vec![], main: None, warp: None, _device: None, next: 1, allowed: HashMap::new(), wrong: vec![], sent: vec![], blocked: counter.blocked, pool };
         assert!(!blocklist::ensure(&e.paths, &e.state).unwrap());   // no list yet, as on a first start
         e.allowed.insert(0, ("the WARP endpoint's name".into(), ["dns:home".to_string()].into()));
         config::save_sing_box(&e.paths, &e.state, &e.ports).unwrap();
@@ -889,6 +970,124 @@ fn an_exit_that_is_down_is_never_replaced_by_another() {
     e.verdict();
 }
 
+/// A task on a pool leaves by the pool's working proxies and by nothing else: not with a dead proxy, a
+/// wrong password, an empty pool, a restarted sing-box or WARP down. Everybody else stays where they were.
+#[test]
+fn a_task_on_a_pool_leaves_only_by_its_proxies() {
+    std::thread::scope(|s| {
+        for exit in config::EXITS {
+            s.spawn(move || {
+                let mut e = Env::new(&format!("pool-{exit}"), exit);
+                let t = &config::TASKS[0];
+                e.allowed.get_mut(&0).unwrap().1.insert("dns:warp".into());   // the proxy with a name; never "dns:home" for it (below)
+                let ids = proxies::add(&mut e.state, "50.0.0.1:1080:me:pass-a\nhttp://me:pass-b@50.0.0.2:8080\ngate-0.example.net:1080:me:pass-c\n50.0.0.1:1080:me:wrong\nhttp://me:wrong@50.0.0.2:8080\n50.0.0.9:1080:me:x", "socks5", "").unwrap();
+                let good = proxies::set_pool(&mut e.state, None, "good", &ids[..3]).unwrap();
+                let bad = proxies::set_pool(&mut e.state, None, "bad", &ids[3..]).unwrap();
+                let empty = proxies::set_pool(&mut e.state, None, "empty", &[]).unwrap();
+                e.use_pool(t, &good, "job");
+                // Not applied, not tested: nowhere to go.
+                assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
+                e.pool_probe(t, None);
+                proxies::apply(&mut e.state);
+                e.restart_with_state();
+                assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
+                e.pool_probe(t, None);
+
+                let ok = e.test_proxies(&ids);
+                assert_eq!(ok, [true, true, true, false, false, false], "see {}", e.dir);
+                e.pool_probe(t, None);   // nobody has moved it yet
+                assert_eq!(e.pool.steer(t, false).unwrap(), format!("p-{}", ids[0]));
+                e.pool_probe(t, Some("proxy-a"));
+                e.pool_private(t);
+                for src in ["auto", "auto-noads", "warp", "tor", "local"] { e.quick(src, exit); }
+
+                // A new one per job, asked for by the task itself, and only with its password.
+                for (label, via) in [("Proxy 2", "proxy-b"), ("Proxy 3", "proxy-c"), ("Proxy 1", "proxy-a")] {
+                    assert_eq!(e.ask_control(Some(t.name), "/next"), Some(json!({ "exit": "pool", "proxy": label })));
+                    e.pool_probe(t, Some(via));
+                }
+                assert_eq!(e.ask_control(Some(t.name), "/now").unwrap()["proxy"], "Proxy 1");
+                assert_eq!((e.ask_control(None, "/next"), e.ask_control(Some("tor"), "/next")), (None, None));
+                e.pool_probe(t, Some("proxy-a"));
+
+                // The one in use dies with a connection open: noticed, left out, and the connection ends.
+                let n = e.probe("a connection open while its proxy dies".into(), &["proxy-a"]);
+                let mut open = e.task_open(t, &public4(n).to_string());
+                e.log.1.lock().unwrap().insert("proxy-a");
+                e.pool_probe(t, None);   // until it is noticed: nothing, and by no other way
+                let api = |m: &str, p: &str, b: Option<Value>| e.pool.api(m, p, b);
+                assert!(!proxies::answers(&api, &format!("p-{}", ids[0])) && proxies::answers(&api, &format!("p-{}", ids[1])));
+                assert_eq!(e.test_proxies(&ids[..1]), [false]);
+                assert_eq!(e.pool.steer(t, false).unwrap(), format!("p-{}", ids[1]));
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = open.write_all(b"after");
+                let after = matches!(open.read(&mut [0u8; 64]), Ok(k) if k > 0);
+                e.expect(n, after.then(|| "still open".into()), None);
+                e.pool_probe(t, Some("proxy-b"));
+
+                // A crash: refused until the panel has steered again.
+                e.restart_with_state();
+                e.pool_probe(t, None);
+                assert!(e.pool.steer(t, false).unwrap().starts_with("p-"));
+                e.log.1.lock().unwrap().insert("proxy-b");
+                e.log.1.lock().unwrap().insert("proxy-c");
+                assert_eq!(e.test_proxies(&ids[..3]), [false; 3]);
+                assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
+                e.pool_probe(t, None);
+                e.log.1.lock().unwrap().clear();
+                assert_eq!(e.test_proxies(&ids[..3]), [true; 3]);
+
+                // The list changes: a proxy that was taken off is never used again.
+                proxies::remove(&mut e.state, &ids[0]).unwrap();
+                proxies::apply(&mut e.state);
+                e.restart_with_state();
+                for _ in 0..3 { assert!([&ids[1], &ids[2]].iter().any(|i| e.pool.steer(t, true).unwrap() == format!("p-{i}"))); }
+                e.use_pool(t, &good, "fixed");
+                assert_eq!(e.pool.steer(t, false).unwrap(), e.pool.steer(t, true).unwrap());
+
+                // Pools with nothing that works.
+                for p in [&bad, &empty] {
+                    e.use_pool(t, p, "job");
+                    assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
+                    e.pool_probe(t, None);
+                    assert_eq!(e.ask_control(Some(t.name), "/next").unwrap()["error"], "no proxy in the pool works");
+                    e.pool_probe(t, None);
+                }
+                // Even forced onto them, a wrong password and a dead address lead nowhere.
+                for id in &ids[3..] {
+                    e.pool.api("PUT", &format!("/proxies/{}", proxies::selector(t)), Some(json!({ "name": format!("p-{id}") }))).unwrap();
+                    e.pool_probe(t, None);
+                }
+
+                // WARP down: the proxies are not dialled from home instead.
+                e.use_pool(t, &good, "fixed");
+                let on = e.pool.steer(t, false).unwrap();
+                let via = if on == format!("p-{}", ids[1]) { "proxy-b" } else { "proxy-c" };
+                e.pool_probe(t, Some(via));
+                e.warp_down();
+                e.pool_down(t, via);
+                e.warp_up();
+                e.warp_ready();
+                e.pool_probe(t, Some(via));
+
+                for fixed in ["tor", "warp"] {
+                    proxies::set_task(&mut e.state, t.name, fixed, "fixed", 30).unwrap();
+                    *e.pool.state.lock().unwrap() = e.state.clone();
+                    assert_eq!(e.pool.steer(t, false).unwrap(), fixed);
+                    e.pool_probe(t, Some(fixed));
+                }
+                for src in ["auto", "local"] { e.quick(src, exit); }
+                // The proxy that has a name was looked up through WARP. The home resolver only ever sees WARP's own.
+                let asked: Vec<String> = e.log.0.lock().unwrap().iter().filter(|x| x.what == What::Dns && x.host.starts_with("gate-")).map(|x| x.via.to_string()).collect();
+                assert!(!asked.is_empty() && asked.iter().all(|v| v == "warp"), "the proxy's name was looked up by {asked:?}");
+                let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap_or_default();
+                assert!(["pass-a", "pass-b", "pass-c"].iter().all(|p| !log.contains(p)), "sing-box.log has a proxy's password");
+                e.verdict();
+            });
+        }
+    });
+}
+
 /// Blocking: names on the list get nowhere for a device with the switch on, and are ordinary names for
 /// everybody else. The list and the exceptions change while sing-box runs, and a bad list changes nothing.
 #[test]
@@ -1044,6 +1243,103 @@ impl Env {
         let n = self.probe(format!("{at}: UDP"), &["nothing"]);
         let got = text(udp_ask(port, (public4(n).to_string(), 443, quic()), 1));
         self.expect(n, got, None);
+    }
+
+    fn use_pool(&mut self, t: &config::Task, pool: &str, rotate: &str) {
+        proxies::set_task(&mut self.state, t.name, &format!("pool:{pool}"), rotate, 30).unwrap();
+        *self.pool.state.lock().unwrap() = self.state.clone();
+    }
+    /// What the button on the page does: the new file, then sing-box again.
+    fn restart_with_state(&mut self) {
+        config::save_sing_box(&self.paths, &self.state, &self.ports).unwrap();
+        *self.pool.state.lock().unwrap() = self.state.clone();
+        self.main_crash();
+    }
+    /// The panel's own test of these proxies, noted as it does. Which of them work.
+    fn test_proxies(&mut self, ids: &[String]) -> Vec<bool> {
+        let list: Vec<proxies::Proxy> = ids.iter().filter_map(|i| proxies::list(&self.state).into_iter().find(|p| &p.id == i)).collect();
+        let r = crate::probe::test_proxies(&list, self.ports.warp, "http://1.1.1.1/cdn-cgi/trace", &self.paths, &|args| {
+            let c = Command::new(&self.sb).args(args).current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().map_err(|e| e.to_string())?;
+            crate::into_job(job(), &c);
+            Ok(c)
+        });
+        assert!(!std::path::Path::new(&self.paths.proxy_test()).exists());   // it held the passwords
+        let mut h = self.pool.health.lock().unwrap();
+        for (id, r) in &r { proxies::note(&mut h, id, r, 1); }
+        ids.iter().map(|i| r.iter().any(|(id, r)| id == i && r["ok"] == true && r["country"] == "NL")).collect()
+    }
+    /// A task's connections while its pool stands on one proxy (or another exit), or on nothing.
+    fn pool_probe(&mut self, t: &config::Task, via: Option<&'static str>) {
+        let (port, pass) = (self.ports.task, self.password(t));
+        let login = Some((t.name, pass.as_str()));
+        let at = format!("task {} (default {}, on {})", t.name, self.state["exit"].as_str().unwrap(), via.unwrap_or("nothing"));
+        let n = self.probe(format!("{at}: a name"), &[via.unwrap_or("nothing"), "dns:warp"]);
+        let got = task_ask(port, login, &format!("pub-{n}.example.net"), 443, true);
+        self.expect(n, got, via);
+        for (h, v6) in [("IPv4", false), ("IPv6", true)] {
+            let n = self.probe(format!("{at}: {h}"), &[via.unwrap_or("nothing")]);
+            let got = task_ask(port, login, &if v6 { public6(n).to_string() } else { public4(n).to_string() }, 443, true);
+            self.expect(n, got, via);
+        }
+        let n = self.probe(format!("{at}: a plain request"), &[via.unwrap_or("nothing"), "dns:warp"]);
+        task_ask(port, login, &format!("pub-{n}.example.net"), 80, false);
+        let seen = self.log.0.lock().unwrap().iter().any(|e| e.what == What::Tcp && probe_of(e) == Some(n));
+        self.expect(n, seen.then(|| "sent".into()), via.map(|_| "sent"));
+    }
+    /// While WARP is down. What waits may still leave by the same proxy when it is back.
+    fn pool_down(&mut self, t: &config::Task, via: &'static str) {
+        let (port, pass) = (self.ports.task, self.password(t));
+        for name in [true, false] {
+            let n = self.probe(format!("task {} on {via}, WARP down, name {name}", t.name), &[via, "dns:warp"]);
+            let got = task_ask(port, Some((t.name, pass.as_str())), &if name { format!("pub-{n}.example.net") } else { public4(n).to_string() }, 443, true);
+            self.expect(n, got, None);
+        }
+    }
+    /// Private addresses are refused here: no proxy is asked for one either.
+    fn pool_private(&mut self, t: &config::Task) {
+        let (port, pass) = (self.ports.task, self.password(t));
+        for h in ["127.0.0.1", "::1", "localhost", "192.168.1.1", "10.77.0.1", "100.64.0.1", "fd00::1", "::ffff:127.0.0.1"] {
+            let n = self.probe(format!("task {} on a pool: {h}", t.name), &["nothing"]);
+            let got = task_ask(port, Some((t.name, pass.as_str())), h, 20000 + n, true);
+            self.expect(n, got, None);
+        }
+        for k in ["lo4", "lan", "ula", "mix"] {
+            let n = self.probe(format!("task {} on a pool: a name for a private address ({k})", t.name), &["dns:warp"]);
+            let got = task_ask(port, Some((t.name, pass.as_str())), &format!("{k}-{n}.example.net"), 20000 + n, true);
+            self.expect(n, got, None);
+        }
+        for l in [None, Some((t.name, "wrong"))] {
+            let n = self.probe(format!("task {} on a pool: login {l:?}", t.name), &["nothing"]);
+            let got = task_ask(port, l, &public4(n).to_string(), 443, true);
+            self.expect(n, got, None);
+        }
+    }
+    /// A task's question to the panel through its own login; with another name it has the task's password.
+    fn ask_control(&self, user: Option<&str>, path: &str) -> Option<Value> {
+        use base64::Engine;
+        let auth = user.map(|u| format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{}", self.password(&config::TASKS[0]))))).unwrap_or_default();
+        let host = proxies::CONTROL_HOST;
+        let mut s = TcpStream::connect_timeout(&SocketAddr::from((LOCAL, self.ports.task)), WAIT).ok()?;
+        s.set_read_timeout(Some(WAIT)).ok()?;
+        s.write_all(format!("GET http://{host}{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{auth}\r\n").as_bytes()).ok()?;
+        let mut r = Vec::new();
+        let mut b = [0u8; 2048];
+        while let Ok(n) = s.read(&mut b) { if n == 0 { break; } r.extend(&b[..n]); }
+        serde_json::from_slice(&r[crate::find(&r, b"\r\n\r\n")? + 4..]).ok()
+    }
+    /// A connection of the task that stays open.
+    fn task_open(&self, t: &config::Task, host: &str) -> TcpStream {
+        use base64::Engine;
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", t.name, self.password(t)));
+        let mut s = TcpStream::connect((LOCAL, self.ports.task)).unwrap();
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n").as_bytes()).unwrap();
+        let mut b = [0u8; 512];
+        let n = s.read(&mut b).unwrap();
+        assert!(b[..n].starts_with(b"HTTP/1.1 200"));
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert!(s.read(&mut b).unwrap() > 0);
+        s
     }
 
     /// Puts a list in place the way the panel does, and gives the running sing-box time to take it.

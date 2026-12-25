@@ -202,7 +202,7 @@ pub struct Counter {
 /// A free loopback port for TCP and UDP that is none of `not`. UDP is asked first: Windows gives UDP ports out
 /// from 49152 up, but TCP ones from wherever the PC is set to, here from 1024, where the services live. It
 /// also keeps whole runs of ports back, so there are many tries.
-fn free_port(not: &[u16]) -> std::io::Result<(TcpListener, UdpSocket, u16)> {
+pub fn free_port(not: &[u16]) -> std::io::Result<(TcpListener, UdpSocket, u16)> {
     let mut last = std::io::Error::other("no free port");
     for _ in 0..500 {
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;

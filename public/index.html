@@ -53,6 +53,36 @@
   <div id="history" class="history"></div>
 </section>
 
+<details class="panel details" id="proxies-panel">
+  <summary><h2>Proxies</h2><span class="sub" id="proxies-sub"></span></summary>
+  <div class="detail-grid proxies">
+    <div id="px-pending" class="px-pending" hidden>
+      <span>The list has changes that are not in use yet.</span>
+      <button id="px-apply" class="btn" type="button">Apply: devices drop for a few seconds</button>
+    </div>
+    <div>
+      <div class="px-head"><h3>Proxies</h3><button id="px-test" class="icon-btn" type="button" title="Test every proxy" aria-label="Test every proxy"></button></div>
+      <div id="px-list" class="profiles"></div>
+      <form id="px-add" class="px-add">
+        <label class="field">Add (one per line)
+          <textarea id="px-text" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="host:port:name:password"></textarea></label>
+        <div class="row">
+          <input id="px-label" type="text" maxlength="30" placeholder="Label" aria-label="Label for the new proxies" autocomplete="off">
+          <select id="px-kind" aria-label="Type"><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select>
+          <button class="btn" type="submit">Add</button>
+        </div>
+      </form>
+    </div>
+    <div>
+      <h3>Pools</h3>
+      <div id="px-pools" class="px-pools"></div>
+      <form id="px-pool-add" class="row"><input id="px-pool-name" type="text" maxlength="30" placeholder="New pool name" aria-label="New pool name" autocomplete="off"><button class="btn" type="submit">Add</button></form>
+      <h3 class="px-tasks-head">Tasks</h3>
+      <div id="px-tasks" class="px-pools"></div>
+    </div>
+  </div>
+</details>
+
 <details class="panel details" id="settings-panel">
   <summary><h2>Settings</h2><span class="sub" id="settings-sub"></span></summary>
   <div class="detail-grid settings">

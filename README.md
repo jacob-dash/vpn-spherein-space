@@ -55,7 +55,7 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 
 **On the PC itself**
 - `127.0.0.1:2080` is an HTTP + SOCKS5 proxy on the default exit; `2081` is WARP only, `2082` is Tor only, `2083` is Direct.
-- `127.0.0.1:2084` is the **task port**: an HTTP proxy where each task (a program such as the Subdomain Finder) has its own name and password and leaves by one fixed exit.
+- `127.0.0.1:2084` is the **task port**: an HTTP proxy where each task (a program such as the Subdomain Finder) has its own name and password and leaves by the exit chosen for it: WARP, Tor or a [pool of proxies](#proxy-pools).
 
 **Checks and supervision**
 - Exit tests at start and every 30 minutes: exit IP, country, WARP and Tor confirmation, response time and download speed. A remote test goes the whole way a phone does.
@@ -118,7 +118,7 @@ flowchart LR
 - **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first and connects to the address, also while Tor is the default, so `.onion` sites work only on the *Tor* profile.
 - **UDP never uses Direct for remote devices.** sing-box picks a UDP association's route from its first packet, and later packets in the same association can name any address. Through Direct, a device could reach this PC or the LAN. Remote UDP therefore goes through WARP. On the *Default exit* profile it is sent to Tor while Tor is the default, so it fails, because Tor cannot carry UDP. The *Tor* profile refuses UDP outright, QUIC included; only DNS packets are answered.
 - **Local proxies never loop back.** The proxies on `127.0.0.1:2080-2083` refuse `localhost` and loopback destinations, both typed and resolved. Names are resolved and checked again; the Tor-only proxy passes names to Tor unresolved. For UDP only the first packet of an association is checked.
-- **Tasks have one exit and no way round it.** The task port `2084` is for programs that must never leave another way. A task signs in with its name and password and leaves by the exit written next to its name (`TASKS` in `rust/src/config.rs`; so far `subdomainfinder` by WARP), whatever the default exit is. If that exit is down, the connection fails. TCP only. Private, loopback and other non-public addresses are refused, typed or behind a name; names are resolved by `1.1.1.1` over DNS-over-HTTPS through WARP. Without the right name and password nothing gets through. sing-box says `200` to a `CONNECT` before it has reached the other side, so a refusal shows as a closed connection.
+- **Tasks have one exit and no way round it.** The task port `2084` is for programs that must never leave another way. A task signs in with its name and password and leaves by the exit chosen for it on the page, whatever the default exit is (`TASKS` in `rust/src/config.rs` lists the tasks and what each starts with; so far `subdomainfinder`, on WARP). If that exit is down, the connection fails. TCP only. Private, loopback and other non-public addresses are refused, typed or behind a name; names are resolved by `1.1.1.1` over DNS-over-HTTPS through WARP. Without the right name and password nothing gets through. sing-box says `200` to a `CONNECT` before it has reached the other side, so a refusal shows as a closed connection.
 - **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. `sing-box.json` is rewritten with every switch, so a sing-box that crashes comes back on the current exit. A switch to a more private exit closes the connections still leaving through a less private one.
 
 ### Ad blocking
@@ -132,9 +132,20 @@ A device with the switch on gets another internal UUID for the same profile. It 
 - **No restart.** sing-box watches both files and takes a new list or exception while it runs. Turning the switch closes that device's tunnels, so it connects again with the new setting; its apps may remember a refused name for a little longer.
 - **Only a number is kept.** Refused lookups (type A) and TCP connections go to a counter in the panel, which reads no name. The page shows the total.
 
+### Proxy pools
+
+Bought SOCKS5 or HTTP proxies with a name and password, for tasks only. Devices and the default exit never use them.
+
+- **The list.** Paste one proxy per line (`host:port:name:password`, `name:password@host:port`, or either as a `socks5://` or `http://` address), up to 64. Only public addresses are taken. The page never shows a name or password again; they are in `state.json` and `sing-box.json` and in no log. Adding and removing collect until **Apply**, which checks the new configuration and restarts sing-box (not Tor): devices drop for a few seconds. Switching one off, pools, tasks and rotation need no restart.
+- **Tests.** Each proxy is tested when it is added and every 30 minutes, through a throwaway sing-box, so before it is applied too: does it work, exit address, country, response time. One that failed is tried again every 5 minutes. A proxy a task is on is asked every 2 minutes.
+- **A pool** is a chosen set of them. A task uses one pool, and either stays on one proxy, takes a new one every so many minutes, or takes a new one per job: it asks for `http://proxy.task.invalid/next` through its own login on `2084` when a job starts, and gets `{"exit": "pool", "proxy": "<label>"}` (`/now` tells without moving). Connections already open finish where they are, so jobs that run at the same time under one task share the pool's turn. An address that changes its exit by itself is a pool of one.
+- **Never another way.** A proxy that fails its test is left out until it works again, and connections through it end. A pool that is empty or has no working proxy refuses (`503` to `/next`); nothing falls back to WARP, Tor or home. So does a sing-box that has just started, until the panel has chosen, a few seconds later.
+- **Through WARP.** The proxies are reached through WARP, so their seller does not see the home address. While WARP is down, so is every pool. The names a task asks for are looked up by `1.1.1.1` through WARP, and private addresses are refused before a proxy is asked.
+- **Limits count per source, over all proxies together.** A pool is there so one blocked address does not stop a task, not to get more out of a source than it allows. This is up to the task: the panel does not see what it asks for.
+
 ### What the leak test proves
 
-`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits and of this PC's own resolver. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with the panel's own code while connections are open, crashes sing-box, and takes Tor and WARP down and up again. Devices with ads blocked go through all of it too, and a test of their own checks that listed names get nowhere for them, and stay ordinary names for everyone else, while the list and the exceptions change.
+`cargo test` includes a leak test ([`rust/src/leak_test.rs`](rust/src/leak_test.rs)). It starts the pinned sing-box on the configuration this code generates, on spare loopback ports with throwaway keys, with recorders in place of the exits and of this PC's own resolver. For every profile and every local proxy, under each default exit, it sends TCP, UDP and DNS packets over IPv4 and IPv6, to names and to addresses, including private ones, and fails if anything reaches an exit that the table above does not allow. It also switches the default exit with the panel's own code while connections are open, crashes sing-box, and takes Tor and WARP down and up again. Devices with ads blocked go through all of it too, and a test of their own checks that listed names get nowhere for them, and stay ordinary names for everyone else, while the list and the exceptions change. For the pools it plays three proxies, a wrong password and a dead address, and checks that a task leaves by the chosen one only: while they rotate, when one dies with a connection open, after a crash, when the list changes, with nothing left in the pool, and with WARP down.
 
 What it does not cover:
 
@@ -246,7 +257,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | 2081 | SOCKS5, WARP only (also Tor's upstream and the WARP test) | loopback |
 | 2082 | SOCKS5, Tor only | loopback |
 | 2083 | SOCKS5, Direct only (test baseline) | loopback |
-| 2084 | HTTP proxy, a name and password per task, one fixed exit each | loopback; `hostlink` carries it to the cluster, where only that task's pod may reach it |
+| 2084 | HTTP proxy, a name and password per task, each with its own exit or pool | loopback; `hostlink` carries it to the cluster, where only that task's pod may reach it |
 | 9052 / 9053 | Tor SOCKS / control port (cookie auth) | loopback |
 | 9054 (UDP) | Tor's `DNSPort`: DNS packets from the *Tor* profile and `2082` | loopback |
 | 9095 | sing-box Clash API (secret) | loopback |
@@ -255,15 +266,16 @@ Everything is set by environment variables. Nothing secret is read from the repo
 
 | File | Contents |
 | --- | --- |
-| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit, the ad blocker's exceptions (`adblockAllow`), one password per task (`tasks`; remove one and restart the panel to get a new one). **Private.** |
+| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit, the ad blocker's exceptions (`adblockAllow`), the proxies with their logins (`proxies`, and `proxiesApplied` as sing-box has them), `pools`, what each task uses (`taskUse`), one password per task (`tasks`; remove one and restart the panel to get a new one). **Private.** |
 | `gateway-open.json` | `{"open": [...]}` for the gateway's `openFile`: the tunnel path, the previous one during its grace period, and each device's `/s/<secret>`. Rewritten on every save. |
 | `results.json` | Last exit test results. |
 | `history.jsonl` | One line per exit test (time, exit, ok, ms, Mbps; no errors or addresses). Cut back to the newest 3,000 lines past 512 KB. |
 | `device-stats.json` | Per device id: last seen, tunnels opened, bytes up and down. Saved once a minute when changed. |
+| `proxy-health.json` | Last test of each proxy: result, exit address, country, response time, when it last worked. |
 | `ads.srs`, `ads-allow.json` | The compiled blocklist and its exceptions, as sing-box reads them. A list that is missing or not the one the panel wrote is replaced by an empty one before sing-box starts, and downloaded again. |
 | `blocklist.json` | The list's hash, number of names and age, and how much was refused in all. |
-| `sing-box.json`, `torrc` | Generated configs. `sing-box.json` is rewritten when the default exit changes. |
-| `remote-test.json` | Config of the throwaway client used by the remote test. |
+| `sing-box.json`, `torrc` | Generated configs. `sing-box.json` is rewritten when the default exit, a task's exit or the applied proxies change. |
+| `remote-test.json` | Config of the throwaway client used by the remote test. `proxy-test.json` is the same for the proxies; it is there only while a test runs. |
 | `server.log`, `sing-box.log`, `tor.log` | Logs (capped, see [Operations](#operations)). |
 | `children.pids` | PIDs and exe paths of sing-box, Tor and the test client, so the next start can end any that survived. |
 | `tor-data\` | Tor's data directory. |
@@ -278,6 +290,7 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 | `GET` | `/api/state` | any owner session | Status: default exit, health, processes, test results, traffic, profiles, devices (name, profile, use; no links), settings, `linksId`. |
 | `GET` | `/api/history` | any owner session | The last 7 days of tests per exit: `[time ms, ok, ms, Mbps]`. |
 | `GET` | `/api/links` | owner + `hwk` | Each device's `vless://` link and subscription address, the bridge lines, the ad blocker's exceptions, and `linksId`. |
+| `GET` | `/api/proxies` | owner + `hwk` | Proxies (label, address, last test; no logins), pools, and what each task uses and stands on. |
 | `GET` | `/s/<secret>` | the secret | A device's subscription: its link, base64 encoded, with `profile-update-interval: 6`. |
 | `GET` | `/`, `/app.js`, `/style.css`, `/icon.svg`, `/qrcode.js` | owner + `hwk` | The control page. Served with an ETag and `Cache-Control: private, no-cache`. |
 | `POST` | `/api/exit` | owner + `hwk` | `{"exit": "warp" \| "tor" \| "direct"}` sets the default exit. |
@@ -287,6 +300,7 @@ All routes are on `127.0.0.1:8850`. Apart from `/healthz` and the tunnel path, e
 | `POST` | `/api/devices` | owner + `hwk` | `{"action": "add", "name", "profile"}`, `{"action": "rename", "id", "name"}`, `{"action": "renew", "id"}` (new UUID and subscription address), `{"action": "adblock", "id", "on": true \| false}` or `{"action": "remove", "id"}`. Renew, adblock and remove close the device's tunnels. |
 | `POST` | `/api/settings` | owner + `hwk` | `{"pathRotation": "off" \| "daily" \| "weekly"}`, counted from now. |
 | `POST` | `/api/blocklist` | owner + `hwk` | `{"allow": ["example.com", ...]}` sets the exceptions (up to 200). |
+| `POST` | `/api/proxies` | owner + `hwk` | `{"action": ...}`: `add` (`text`, `kind`, `label`), `label`, `switch` (`on`), `remove`, `test` (`id`, or all without it), `apply`; `pool` (`id` to change one, `name`, `proxies`), `remove-pool`; `task` (`task`, `exit`: `warp`, `tor` or `pool:<id>`, `rotate`: `fixed`, `job` or `minutes`, `minutes`). |
 | `POST` | `/api/tor` | owner + `hwk` | `{"countries": ["de", ...], "bridges": ["obfs4 ...", ...]}`; empty lists clear them. Refused if Tor refuses them. |
 | `GET` (Upgrade) | `/t/<secret>` | VLESS UUID | The tunnel, piped to sing-box. A wrong path is a 404. |
 
@@ -341,6 +355,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 │       ├── blocklist.rs   Ad blocking: list download and checks, exceptions, counter
 │       ├── config.rs      Ports, paths, state.json, sing-box.json and torrc generation, vless links
 │       ├── devices.rs     Devices, subscriptions, tunnel UUID/path rewrite, path moves
+│       ├── proxies.rs     Proxies, pools, which exit each task uses, rotation
 │       ├── history.rs     Test history (history.jsonl)
 │       ├── leak_test.rs   The leak test (test builds only)
 │       ├── tor.rs         Tor exit countries and bridges, control port
@@ -375,6 +390,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 | 403 "Sign in with your security key." | The session was not made with a security key. Only `/api/state` works without one. |
 | A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly eleven ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
 | A site or app breaks on one device | Turn its shield off to see whether the blocklist is the cause, then add the site under **Settings**, *Never block*. |
+| A task gets nowhere | On the page, **Proxies**: *No proxy works: refused* means no proxy in its pool passed its last test, or the list was not applied. Its pool also needs WARP. |
 | Remote devices are slow | Remote speed is capped by the home upload. Compare the remote test with the local WARP test on the page. |
 
 ## License
