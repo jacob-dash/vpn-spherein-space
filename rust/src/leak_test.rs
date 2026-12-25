@@ -119,7 +119,7 @@ enum What { Tcp, Udp, Dns }
 struct Event { at: Instant, via: &'static str, what: What, host: String, port: u16 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<Event>>>, /* the made-up proxies that are dead */ Arc<Mutex<HashSet<&'static str>>>);
+struct Log(Arc<Mutex<Vec<Event>>>, /* the made-up proxies that are dead */ Arc<Mutex<HashSet<&'static str>>>, /* and those sing-box checked */ Arc<Mutex<HashSet<&'static str>>>);
 impl Log {
     fn add(&self, via: &'static str, what: What, host: String, port: u16) {
         self.0.lock().unwrap().push(Event { at: Instant::now(), via, what, host, port });
@@ -291,6 +291,7 @@ fn proxy_conn(mut c: TcpStream, host: &str, port: u16, tls: Tls, log: Log, stop:
     let mut b = [0u8; 4096];
     match (host.as_str(), port) {
         ("1.1.1.1", 443) => {
+            log.2.lock().unwrap().insert(name);
             let mut t = rustls::ServerConnection::new(tls).map_err(std::io::Error::other)?;
             let mut s = rustls::Stream::new(&mut t, &mut c);
             let _ = s.read(&mut b)?;
@@ -1020,7 +1021,11 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 e.log.1.lock().unwrap().insert("proxy-a");
                 e.pool_probe(t, None);   // until it is noticed: nothing, and by no other way
                 let api = |m: &str, p: &str, b: Option<Value>| e.pool.api(m, p, b);
-                assert!(!proxies::answers(&api, &format!("p-{}", ids[0])) && proxies::answers(&api, &format!("p-{}", ids[1])));
+                // sing-box's own check trusts only real certificates, so here it can never pass: what counts is
+                // that it goes through the proxy asked about.
+                assert!(!proxies::answers(&api, &format!("p-{}", ids[0])));
+                proxies::answers(&api, &format!("p-{}", ids[1]));
+                assert_eq!(*e.log.2.lock().unwrap(), HashSet::from(["proxy-b"]));
                 assert_eq!(e.test_proxies(&ids[..1]), [false]);
                 assert_eq!(e.pool.steer(t, false).unwrap(), format!("p-{}", ids[1]));
                 std::thread::sleep(Duration::from_millis(300));
