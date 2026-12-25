@@ -11,6 +11,10 @@
 //!                                  writes a fresh one over it
 //!   health(ok, extra)              the /healthz body: {"ok": .., ...extra}
 //!   error_body(code, message)      {"error": {"code", "message"}}
+//!   request_line(method, route, status, ms, traceparent)
+//!                                  one request as a log line: "request GET /api/leads/{id} 500 12ms trace_id=<32 hex>".
+//!                                  route is the route's template, never the address asked for: a query is cut off and
+//!                                  segments that look like values become :x, but a plain word (/u/jane) would stay
 //!   now_ms()                       storage timestamps are integer ms
 //!   build_info()                   which build runs, for /healthz "build": {commit, dirty, built_at, source}. From env
 //!                                  SPHERE_BUILD at run time (JSON, set in images; source "env"), else the same JSON
@@ -123,6 +127,32 @@ pub fn error_body(code: &str, message: &str) -> serde_json::Value {
     serde_json::json!({ "error": { "code": code, "message": message } })
 }
 
+// The same cleaning as route_of/trace_of in sphere_errors.rs (each file is vendored on its own); clients/kit-vectors.json.
+fn fixed_segment(s: &str) -> bool {
+    let name = |s: &str| (1..=24).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
+    if let Some(n) = s.strip_prefix(':') {
+        return name(n);
+    }
+    if let Some(n) = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        return name(n.strip_prefix('*').unwrap_or(n));
+    }
+    let plain = s.chars().all(|c| c.is_ascii_lowercase() || "._-".contains(c));
+    s.is_empty() || s == "*" || (s.len() <= 24 && plain && s.starts_with(|c: char| c.is_ascii_lowercase()))
+}
+
+pub fn request_line(method: &str, route: &str, status: u16, ms: u64, traceparent: &str) -> String {
+    let path = route.split(['?', '#']).next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').take(9).map(|s| if fixed_segment(s) { s } else { ":x" }).collect();
+    let path: String = segments.join("/").chars().take(160).collect();
+    let good = (3..=7).contains(&method.len()) && method.chars().all(|c| c.is_ascii_uppercase());
+    let status = if (100..=599).contains(&status) { status.to_string() } else { "-".into() };
+    let p: Vec<&str> = traceparent.split('-').collect();
+    let hex = |i: usize, n: usize| p[i].len() == n && p[i].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+    let traced = p.len() == 4 && hex(0, 2) && hex(1, 32) && hex(2, 16) && hex(3, 2) && p[1].contains(|c| c != '0');
+    let trace = if traced { format!(" trace_id={}", p[1]) } else { String::new() };
+    format!("request {} {} {status} {ms}ms{trace}", if good { method } else { "-" }, if path.is_empty() { "-" } else { &path })
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -202,6 +232,17 @@ mod kit_tests {
         write_json(&file, &serde_json::json!({"a": 2})).unwrap();
         assert!(matches!(read_json_state::<serde_json::Value>(&file), JsonState::Ok(v) if v["a"] == 2));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn request_lines() {
+        // Only in this repo: a vendored copy has no vectors beside it.
+        let Ok(text) = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit-vectors.json")) else { return };
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        for c in v["request_line"].as_array().unwrap() {
+            let s = |i: usize| c[i].as_str().unwrap();
+            assert_eq!(request_line(s(0), s(1), c[2].as_u64().unwrap() as u16, c[3].as_u64().unwrap(), s(4)), s(5));
+        }
     }
 
     #[test]
