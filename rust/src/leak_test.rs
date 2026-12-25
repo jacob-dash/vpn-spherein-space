@@ -318,15 +318,22 @@ fn run(exe: &str, args: &[&str], dir: &str, log: &str) -> Proc {
     Proc { child }
 }
 
-fn wait_port(port: u16, what: &str) {
-    let until = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect_timeout(&SocketAddr::from((LOCAL, port)), Duration::from_millis(300)).is_err() {
-        assert!(Instant::now() < until, "{what} does not listen on {port}");
-        std::thread::sleep(Duration::from_millis(50));
+/// Starts sing-box and waits for its ports. Windows may have lent one of them to another program for a
+/// moment since it was chosen; sing-box then ends at once, and is started again.
+fn run_until(exe: &str, config: &str, dir: &str, log: &str, ports: &[u16]) -> Proc {
+    for _ in 0..10 {
+        let mut p = run(exe, &["run", "-c", config], dir, log);
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until && matches!(p.child.try_wait(), Ok(None)) {
+            if ports.iter().all(|p| TcpStream::connect_timeout(&SocketAddr::from((LOCAL, *p)), Duration::from_millis(300)).is_ok()) { return p; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
+    panic!("sing-box with {config} did not start: {}", fs::read_to_string(join(dir, log)).unwrap_or_default());
 }
 
-/// Free ports, for both TCP and UDP. Below 49152, where Windows hands out ports by itself.
+/// Free ports, for both TCP and UDP. Windows may still lend one out later (its own range can start at 1024).
 fn port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let _ = NEXT.compare_exchange(0, 21000 + (std::process::id() % 200) as u16 * 100, Ordering::SeqCst, Ordering::SeqCst);
@@ -439,8 +446,8 @@ impl Env {
         e.tor_up();
         e.warp_up();
         e.main_up();
-        e._device = Some(run(&e.sb, &["run", "-c", "device.json"], &e.dir, "device.log"));
-        for u in internal_users() { wait_port(e.device[u], "the device"); }
+        let ports: Vec<u16> = e.device.values().copied().collect();
+        e._device = Some(run_until(&e.sb, "device.json", &e.dir, "device.log", &ports));
         e
     }
     fn tor_up(&mut self) {
@@ -448,17 +455,14 @@ impl Env {
     }
     fn tor_down(&mut self) { self.tor.clear(); }
     fn warp_up(&mut self) {
-        self.warp = Some(run(&self.sb, &["run", "-c", "warp.json"], &self.dir, "warp.log"));
-        wait_port(self.push, "the fake WARP");
+        self.warp = Some(run_until(&self.sb, "warp.json", &self.dir, "warp.log", &[self.push]));
     }
     fn warp_down(&mut self) { self.warp = None; }
     fn main_up(&mut self) {
         // The file as the panel's own code left it.
         let c = serde_json::from_slice(&fs::read(self.paths.sing_box_json()).unwrap()).unwrap();
         fs::write(join(&self.dir, "main.json"), fakes(c, self.direct, self.home, &self.ca).to_string()).unwrap();
-        self.main = Some(run(&self.sb, &["run", "-c", "main.json"], &self.dir, "main.log"));
-        wait_port(self.ports.vless, "sing-box");
-        wait_port(self.ports.api, "sing-box's API");
+        self.main = Some(run_until(&self.sb, "main.json", &self.dir, "main.log", &[self.ports.vless, self.ports.api]));
         self.warp_ready();
     }
     /// Waits for the WireGuard handshake: a first one that gets lost is tried again only after 5 s.
@@ -1067,10 +1071,11 @@ impl Env {
         let before = self.blocked.load(Ordering::SeqCst);
 
         let n = self.probe(format!("{at}: TCP"), &ok);
-        self.expect(n, tcp_probe(port, &format!("pub-{n}.{zone}"), 443), tcp);
+        self.expect(n, if blocked { tcp_probe(port, &format!("pub-{n}.{zone}"), 443) } else { tcp_ask(port, &format!("pub-{n}.{zone}"), 443) }, tcp);
         // By address, as a phone in VPN mode connects: the name is only in the request.
         let n = self.probe(format!("{at}: TCP to an address"), &ok);
-        let got = text(tcp_exchange(port, &public4(n).to_string(), 80, format!("GET / HTTP/1.1\r\nHost: PUB-{n}.{zone}\r\n\r\n").as_bytes()));
+        let one = || text(tcp_exchange(port, &public4(n).to_string(), 80, format!("GET / HTTP/1.1\r\nHost: PUB-{n}.{zone}\r\n\r\n").as_bytes()));
+        let got = if blocked { one() } else { again(one) };
         self.expect(n, got, tcp);
         let n = self.probe(format!("{at}: UDP"), &ok);
         self.expect(n, text(udp_ask(port, (format!("pub-{n}.{zone}"), 443, quic()), if blocked { 1 } else { p.tries() })), udp);
