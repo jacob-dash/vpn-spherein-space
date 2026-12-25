@@ -206,15 +206,11 @@ pub fn load_state(paths: &Paths) -> Result<Map<String, Value>, String> {
             }
         }
     }
-    if !matches!(s.get("tasks"), Some(Value::Object(_))) {
-        s.insert("tasks".into(), Value::Object(Map::new()));
+    for k in ["tasks", "poolTasks"] {
+        if !matches!(s.get(k), Some(Value::Object(_))) { s.insert(k.into(), Value::Object(Map::new())); }
     }
-    if let Some(Value::Object(tasks)) = s.get_mut("tasks") {
-        for t in TASKS.iter() {
-            if !truthy(tasks.get(t.name)) {
-                tasks.insert(t.name.into(), Value::from(rand(24)));
-            }
-        }
+    for t in TASKS.iter() {
+        if crate::proxies::password(&s, t).is_none() { crate::proxies::set_password(&mut s, t, rand(24)); }
     }
     let exit = s.get("exit").and_then(Value::as_str).filter(|e| EXITS.contains(e)).unwrap_or("warp").to_string();
     s.insert("exit".into(), Value::from(exit));
@@ -311,7 +307,7 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         .collect();
     // A task without a password (never after load_state) gets one nobody knows, not an open door.
     let tasks: Vec<Value> = TASKS.iter()
-        .map(|t| json!({ "username": t.name, "password": s.get("tasks").and_then(|x| x.get(t.name)).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string).unwrap_or_else(|| rand(24)) }))
+        .map(|t| json!({ "username": t.name, "password": crate::proxies::password(s, t).unwrap_or_else(|| rand(24)) }))
         .collect();
     let field = |k: &str| w.get(k).and_then(Value::as_str).unwrap_or("undefined").to_string();
 
