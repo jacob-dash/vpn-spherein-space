@@ -312,6 +312,19 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         .collect();
     let field = |k: &str| w.get(k).and_then(Value::as_str).unwrap_or("undefined").to_string();
 
+    // What the blocklist names and the exceptions don't, for the devices that asked for it.
+    let blocking: Vec<&str> = BLOCKING.iter().map(|(_, u)| *u).collect();
+    let ads = |more: Value| {
+        let mut r = json!({ "type": "logical", "mode": "and", "rules": [{ "auth_user": blocking, "rule_set": "ads" }, { "rule_set": "ads-allow", "invert": true }] });
+        if let (Some(r), Value::Object(m)) = (r.as_object_mut(), more) { r.extend(m); }
+        r
+    };
+    // TCP goes to the panel's counter, which ends it. UDP (QUIC) is refused here: the browser then tries TCP,
+    // so it is counted once.
+    let mut ads_udp = ads(json!({ "action": "reject", "no_drop": true }));
+    ads_udp["rules"][0]["network"] = "udp".into();
+    let ads_tcp = ads(json!({ "outbound": "blocked" }));
+
     let mut rules: Vec<Value> = vec![
         // The WARP endpoint is an inbound too: a packet to our own WARP address, from Cloudflare's
         // side or from a device's own tunnel, comes in here, and sing-box rewrites that address to
@@ -320,18 +333,15 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         // Before the sniffer: after it, a domain rule sees the Host or SNI in the request instead
         // of the name asked for, and "localhost" with another Host got through.
         json!({ "domain": ["localhost"], "domain_suffix": [".localhost"], "action": "reject" }),
+        // By the name asked for, for the same reason. Missed here, it would be refused as a lookup further
+        // down, and sing-box writes a failed lookup to its log, with the name.
+        ads_udp.clone(),
+        ads_tcp.clone(),
         json!({ "action": "sniff" }),
         // A device's own DNS packets (over UDP or TCP, to any resolver) are answered by the servers
         // under "dns" below, which its profile picks.
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
-    // What the blocklist names and the exceptions don't, for the devices that asked for it.
-    let blocking: Vec<&str> = BLOCKING.iter().map(|(_, u)| *u).collect();
-    let ads = |more: Value| {
-        let mut r = json!({ "type": "logical", "mode": "and", "rules": [{ "auth_user": blocking, "rule_set": "ads" }, { "rule_set": "ads-allow", "invert": true }] });
-        if let (Some(r), Value::Object(m)) = (r.as_object_mut(), more) { r.extend(m); }
-        r
-    };
     // Tasks come first and leave no way on: each one by its own exit, whatever the default exit is, and
     // never to a private address, typed or behind a name. The last rule refuses what none matched, so
     // a task can't fall through to the rules for devices, which look at user names too.
@@ -348,12 +358,9 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // everything else is resolved here and checked again, so a public name that
     // points at 127.0.0.1 or 192.168.x.x can't get through.
     rules.extend(no_way_home("remote"));
-    // Ads and trackers, by the name asked for or the one the sniffer found. TCP goes to the panel's counter,
-    // which ends it. UDP (QUIC) is refused here: the browser then tries TCP, so it is counted once.
-    let mut udp = ads(json!({ "action": "reject", "no_drop": true }));
-    udp["rules"][0]["network"] = "udp".into();
-    rules.push(udp);
-    rules.push(ads(json!({ "outbound": "blocked" })));
+    // Ads and trackers again, by the name the sniffer found: a phone in VPN mode connects to addresses.
+    rules.push(ads_udp);
+    rules.push(ads_tcp);
     // The proxies for this PC (2080-2083) have no password: any program here, or a web page
     // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
     // connection back to this PC's own loopback, so a request can't loop through sing-box into
@@ -632,7 +639,7 @@ mod tests {
         let (with, without) = (of(1), of(0));
         for w in ["\"blocked\"", "\"ads\"", "ads-allow"] { assert!(with.to_string().contains(w) && !without.to_string().contains(w), "{w}"); }
         let len = |c: &Value, at: &str| c.pointer(at).unwrap().as_array().unwrap().len();
-        for (at, n) in [("/route/rules", 2), ("/dns/rules", 1), ("/dns/servers", 1), ("/outbounds", 1), ("/route/rule_set", 2)] { assert_eq!(len(&with, at) - len(&without, at), n, "{at}"); }
+        for (at, n) in [("/route/rules", 4), ("/dns/rules", 1), ("/dns/servers", 1), ("/outbounds", 1), ("/route/rule_set", 2)] { assert_eq!(len(&with, at) - len(&without, at), n, "{at}"); }
     }
 
     #[test]
