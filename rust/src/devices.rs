@@ -2,7 +2,7 @@
 // subscription address, so one device can be renamed, given a new link or revoked without
 // touching the others.
 //
-// sing-box only knows the three internal profile UUIDs (state.users) and one internal websocket
+// sing-box only knows the internal UUIDs (state.users, one per profile and one more where ads can be blocked) and one internal websocket
 // path (state.internalPath). Every tunnel passes through this panel, which checks the device's
 // UUID and puts the internal one in its place before sing-box sees it, and sends the internal
 // path instead of the public one. So adding, revoking or renewing a device, and moving the public
@@ -259,6 +259,12 @@ pub fn rename(s: &mut Map<String, Value>, id: &str, name: &str) -> Result<(), &'
 
 pub fn blocks_ads(d: &Map<String, Value>) -> bool { d.get("adblock").and_then(Value::as_bool).unwrap_or(false) }
 
+/// Does this device get in the same way in both states: still there, same UUID, same internal user?
+pub fn same_access(a: &Map<String, Value>, b: &Map<String, Value>, id: &str) -> bool {
+    let of = |s| list(s).into_iter().find(|d| str_of(d, "id") == id).map(|d| (str_of(&d, "uuid").to_string(), user_for(str_of(&d, "profile"), blocks_ads(&d)).to_string()));
+    id == SELFTEST || matches!((of(a), of(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// Blocks ads and trackers for one device, or stops doing so. Its open tunnels keep the old setting.
 pub fn set_adblock(s: &mut Map<String, Value>, id: &str, on: bool) -> Result<(), &'static str> {
     let l = list(s);
@@ -390,7 +396,10 @@ mod tests {
         let uuid = list(&s).iter().find(|d| d["id"] == id.as_str()).unwrap()["uuid"].as_str().and_then(parse_uuid).unwrap();
         let links = links_id(&s);
         for (on, first) in [(true, 0xdd), (false, 0xbb)] {
+            // A tunnel let in just before the change is not one to keep.
+            let before = s.clone();
             set_adblock(&mut s, &id, on).unwrap();
+            assert!(!same_access(&before, &s, &id) && same_access(&before, &s, "d1") && same_access(&s, &s, &id));
             assert_eq!(admit(&s, None, &uuid).unwrap().internal[0], first);
         }
         assert_eq!(links_id(&s), links);
@@ -403,8 +412,10 @@ mod tests {
         renew(&mut s, "d1").unwrap();
         assert!(admit(&s, None, &a).is_none());
         let mut s = state();
+        let before = s.clone();
         remove(&mut s, "d1").unwrap();
         assert!(admit(&s, None, &a).is_none());
+        assert!(!same_access(&before, &s, "d1"));
         assert!(remove(&mut s, "d1").is_err());
     }
 

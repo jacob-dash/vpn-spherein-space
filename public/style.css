@@ -148,6 +148,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .add-device { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
 .field { display: grid; gap: 5px; color: var(--ink2); font-size: .9em; }
 .settings form { display: grid; gap: 10px; align-content: start; }
+.settings form[hidden] { display: none; }
 .settings { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .details[open] .settings { margin-top: 14px; }

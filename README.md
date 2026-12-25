@@ -68,7 +68,7 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 - Exit countries (`ExitNodes`, strict) and bridges (obfs4, webtunnel, meek_lite or plain), applied to the running Tor through its control port and written to `torrc` for the next start.
 
 **Footprint**
-- The Rust server uses about 2 MB of memory, against 59 MB for the Node version. sing-box 1.14.8 uses about 58 MB even with an empty config.
+- The Rust server uses about 2 MB of memory, against 59 MB for the Node version. sing-box 1.14.8 uses about 58 MB even with an empty config. The blocklist added about 3 MB to it, and up to about 17 MB more after several refreshes.
 
 ## How it works
 
@@ -127,7 +127,7 @@ A device with the switch on gets another internal UUID for the same profile. It 
 
 - **What is refused.** A name on the list and everything under it, less the exceptions. DNS packets for it get "no such name"; connections to it are ended, whether the device asked by name or by address (sing-box reads the name in the request, TLS or QUIC hello). A connection by address whose name is hidden (Encrypted Client Hello) and whose lookup went to the device's own encrypted resolver is not seen. Ads that come from the same names as the content, as in YouTube, stay.
 - **Never touched:** *Tor* devices, the proxies on this PC and the tasks.
-- **The list** is [HaGeZi's Multi LIGHT](https://github.com/hagezi/dns-blocklists) (GPL-3.0, about 104,000 names), the variant made to break nothing. The panel downloads it for its own use and it is not part of this repository. It is fetched through WARP once a day, refused if it is cut short, implausibly small or large, or not a list of names, compiled by the pinned sing-box, and test-loaded before it replaces the old one. After a failure the old list stays and the download is tried again an hour later.
+- **The list** is [HaGeZi's Multi LIGHT](https://github.com/hagezi/dns-blocklists) (GPL-3.0, about 104,000 names), the variant made to break nothing. The panel downloads it for its own use and it is not part of this repository. It is fetched through WARP once a day, refused if it is cut short, implausibly small or large, or not a list of names, compiled by the pinned sing-box, and test-loaded before it replaces the old one. After a failure the old list stays and the download is tried again an hour later (ten minutes while there is no list at all).
 - **Exceptions** are under **Settings**, one site per line, each with everything under it. `spherein.space` is never blocked.
 - **No restart.** sing-box watches both files and takes a new list or exception while it runs. Turning the switch closes that device's tunnels, so it connects again with the new setting; its apps may remember a refused name for a little longer.
 - **Only a number is kept.** Refused lookups (type A) and TCP connections go to a counter in the panel, which reads no name. The page shows the total.
@@ -173,7 +173,7 @@ The page also shows the processes (running since, restarts, last exit, blocked),
 | Limit | Value |
 | --- | --- |
 | Headers and body of one request | 30 s in all, else 408 |
-| Request body | 10,000 bytes, else 413 |
+| Request body | 60,000 bytes, else 413 |
 | Open connections | 512, then new ones get 503 |
 | Counted ("proven") tunnels | 64 |
 | Pending tunnels | 128 in all, 16 per visitor address (from `X-Forwarded-For`, which the gateway sets from `CF-Connecting-IP`) |
