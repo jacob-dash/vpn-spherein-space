@@ -334,6 +334,8 @@ function fillTor() {
 }
 let allowFilled = false;
 function fillAllow() {
+  // Until the saved list is shown, Save would replace it with an empty one.
+  $('ads-save').disabled = !linksId;
   if (allowFilled || !linksId) return;
   $('ads-allow').value = allow.join('\n');
   allowFilled = true;
@@ -369,7 +371,7 @@ $('ads-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const list = $('ads-allow').value.split(/[\s,]+/).filter(Boolean);
   act(() => post('/api/blocklist', { allow: list }), 'Exceptions saved').then((ok) => {
-    if (ok) { allowFilled = false; links = {}; linksId = null; }
+    if (ok) { allowFilled = false; links = {}; linksId = null; $('ads-save').disabled = true; }
   });
 });
 $('tor-form').addEventListener('submit', (e) => {
