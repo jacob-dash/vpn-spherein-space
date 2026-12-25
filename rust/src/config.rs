@@ -26,6 +26,15 @@ pub const PROFILES: [Profile; 3] = [
     Profile { name: "tor", label: "Tor (over WARP)", note: "Anonymous, slower; sites see a Tor exit" },
 ];
 
+/// A program with a login of its own on the task port, and the one outbound it leaves by. The name
+/// is its user name there; its password is in state.json under "tasks". A pool of proxies would be
+/// another outbound to name here.
+pub struct Task {
+    pub name: &'static str,
+    pub exit: &'static str,
+}
+pub const TASKS: [Task; 1] = [Task { name: "subdomainfinder", exit: "warp" }];
+
 #[derive(Clone, Copy)]
 pub struct Ports {
     pub ui: u16,          // this server (the gateway sends vpn.spherein.space here)
@@ -38,14 +47,15 @@ pub struct Ports {
     pub tor_control: u16,
     pub api: u16,         // sing-box clash API (loopback, secret)
     pub tor_dns: u16,     // tor.exe's own DNSPort (UDP): lookups from the Tor profile
+    pub task: u16,        // HTTP proxy with a password per task (TASKS); hostlink takes it to the cluster
 }
 
-pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054 };
+pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084 };
 
 impl Ports {
-    /// SPHERE_VPN_TEST_PORTS (ten ports, comma separated, in the order above) is for a test
+    /// SPHERE_VPN_TEST_PORTS (eleven ports, comma separated, in the order above) is for a test
     /// copy next to the live panel; the bool says whether it is set. A list that isn't exactly
-    /// ten ports is refused instead of quietly falling back to the live ones.
+    /// eleven ports is refused instead of quietly falling back to the live ones.
     pub fn load() -> Result<(Ports, bool), String> {
         match std::env::var("SPHERE_VPN_TEST_PORTS") {
             Err(_) => Ok((LIVE_PORTS, false)),
@@ -55,14 +65,14 @@ impl Ports {
     pub fn parse(v: &str) -> Result<Ports, String> {
         let p: Vec<u16> = v.split(',').map(|x| x.trim().parse::<u16>()).collect::<Result<_, _>>()
             .map_err(|_| format!("SPHERE_VPN_TEST_PORTS={v:?} is not a list of ports"))?;
-        if p.len() != 10 || p.contains(&0) {
-            return Err(format!("SPHERE_VPN_TEST_PORTS needs ten ports, got {v:?}"));
+        if p.len() != 11 || p.contains(&0) {
+            return Err(format!("SPHERE_VPN_TEST_PORTS needs eleven ports, got {v:?}"));
         }
-        let live = [8850, 8851, 2080, 2081, 2082, 2083, 9052, 9053, 9095, 9054];
+        let live = [8850, 8851, 2080, 2081, 2082, 2083, 9052, 9053, 9095, 9054, 2084];
         if let Some(x) = p.iter().find(|x| live.contains(x)) {
             return Err(format!("SPHERE_VPN_TEST_PORTS uses port {x}, which the live panel owns"));
         }
-        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9] })
+        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9], task: p[10] })
     }
 }
 
@@ -165,6 +175,16 @@ pub fn load_state(paths: &Paths) -> Result<Map<String, Value>, String> {
             }
         }
     }
+    if !matches!(s.get("tasks"), Some(Value::Object(_))) {
+        s.insert("tasks".into(), Value::Object(Map::new()));
+    }
+    if let Some(Value::Object(tasks)) = s.get_mut("tasks") {
+        for t in TASKS.iter() {
+            if !truthy(tasks.get(t.name)) {
+                tasks.insert(t.name.into(), Value::from(rand(24)));
+            }
+        }
+    }
     let exit = s.get("exit").and_then(Value::as_str).filter(|e| EXITS.contains(e)).unwrap_or("warp").to_string();
     s.insert("exit".into(), Value::from(exit));
     if matches!(s.get("torOverWarp"), None | Some(Value::Null)) {
@@ -222,7 +242,7 @@ pub fn link(s: &Map<String, Value>, uuid: &str, name: &str) -> String {
     format!("vless://{uuid}@{HOST}:443?{}#{}", q.join("&"), uri_component(&format!("Spherein \u{b7} {name}")))
 }
 
-// Addresses a remote device must never reach: private, loopback, link-local, CGNAT,
+// Addresses a remote device or a task must never reach: private, loopback, link-local, CGNAT,
 // "this network", multicast and broadcast. ::ffff:0:0/96 (IPv4-mapped IPv6, e.g.
 // ::ffff:127.0.0.1) is refused whole: an IPv4 range never matches its mapped form, and
 // whether ip_is_private unmaps first is not something to rely on.
@@ -233,10 +253,10 @@ const LOCAL_RESOLVED: [&str; 3] = ["local", "local-warp", "local-direct"];
 /// This PC's own loopback, as the local proxies must never reach it.
 const LOOPBACK: [&str; 5] = ["127.0.0.0/8", "::1/128", "::ffff:127.0.0.0/104", "0.0.0.0/32", "::/128"];
 
-fn local_only() -> Vec<Value> {
+fn no_way_home(inbound: &str) -> Vec<Value> {
     vec![
-        json!({ "inbound": ["remote"], "ip_is_private": true, "action": "reject" }),
-        json!({ "inbound": ["remote"], "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "224.0.0.0/3", "::/128", "::1/128", "::ffff:0:0/96",
+        json!({ "inbound": [inbound], "ip_is_private": true, "action": "reject" }),
+        json!({ "inbound": [inbound], "ip_cidr": ["0.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "224.0.0.0/3", "::/128", "::1/128", "::ffff:0:0/96",
             "fe80::/10", "fc00::/7", "ff00::/8"],
             "action": "reject" }),
     ]
@@ -258,6 +278,10 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     let users: Vec<Value> = PROFILES.iter()
         .map(|p| json!({ "name": p.name, "uuid": s.get("users").and_then(|u| u.get(p.name)).cloned().unwrap_or(Value::Null) }))
         .collect();
+    // A task without a password (never after load_state) gets one nobody knows, not an open door.
+    let tasks: Vec<Value> = TASKS.iter()
+        .map(|t| json!({ "username": t.name, "password": s.get("tasks").and_then(|x| x.get(t.name)).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string).unwrap_or_else(|| rand(24)) }))
+        .collect();
     let field = |k: &str| w.get(k).and_then(Value::as_str).unwrap_or("undefined").to_string();
 
     let mut rules: Vec<Value> = vec![
@@ -273,12 +297,22 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         // under "dns" below, which its profile picks.
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
+    // Tasks come first and leave no way on: each one by its own exit, whatever the default exit is, and
+    // never to a private address, typed or behind a name. The last rule refuses what none matched, so
+    // a task can't fall through to the rules for devices, which look at user names too.
+    rules.extend(no_way_home("tasks"));
+    rules.push(json!({ "inbound": ["tasks"], "action": "resolve" }));
+    rules.extend(no_way_home("tasks"));
+    for t in TASKS.iter() {
+        rules.push(json!({ "inbound": ["tasks"], "auth_user": [t.name], "outbound": t.exit }));
+    }
+    rules.push(json!({ "inbound": ["tasks"], "action": "reject" }));
     // Nothing that comes in over the tunnel may reach this PC or the home network.
     // Literal addresses are checked first; then the Tor profile leaves with its
     // hostname unresolved (the Tor exit resolves it and refuses private ranges);
     // everything else is resolved here and checked again, so a public name that
     // points at 127.0.0.1 or 192.168.x.x can't get through.
-    rules.extend(local_only());
+    rules.extend(no_way_home("remote"));
     // The proxies for this PC (2080-2083) have no password: any program here, or a web page
     // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
     // connection back to this PC's own loopback, so a request can't loop through sing-box into
@@ -299,7 +333,7 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     rules.push(json!({ "inbound": ["remote"], "network": "udp", "auth_user": ["tor"], "action": "reject" }));
     rules.push(json!({ "auth_user": ["tor"], "outbound": "tor" }));
     rules.push(json!({ "inbound": ["remote"], "action": "resolve" }));
-    rules.extend(local_only());
+    rules.extend(no_way_home("remote"));
     rules.push(json!({ "inbound": ["remote"], "network": "udp", "auth_user": ["auto"], "outbound": "udp-exit" }));
     rules.push(json!({ "inbound": ["remote"], "network": "udp", "outbound": "warp" }));
     rules.push(json!({ "inbound": ["local-warp"], "outbound": "warp" }));
@@ -353,6 +387,8 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
             { "type": "socks", "tag": "local-warp", "listen": "127.0.0.1", "listen_port": ports.warp },
             { "type": "socks", "tag": "local-tor", "listen": "127.0.0.1", "listen_port": ports.tor },
             { "type": "socks", "tag": "local-direct", "listen": "127.0.0.1", "listen_port": ports.direct },
+            // HTTP only, so there is no UDP to send. Nothing gets in without a task's name and password.
+            { "type": "http", "tag": "tasks", "listen": "127.0.0.1", "listen_port": ports.task, "users": tasks },
         ],
         "outbounds": [
             { "type": "socks", "tag": "tor", "server": "127.0.0.1", "server_port": ports.tor_socks, "version": "5" },
@@ -448,11 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn test_ports_must_be_ten_and_not_the_live_ones() {
-        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054").is_ok());
+    fn test_ports_must_be_eleven_and_not_the_live_ones() {
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054,12084").is_ok());
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054,2084").is_err());
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054").is_err());
         assert!(Ports::parse("18850,18851").is_err());
-        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,x").is_err());
-        assert!(Ports::parse("8850,18851,12080,12081,12082,12083,19052,19053,19095,19054").is_err());
+        assert!(Ports::parse("18850,18851,12080,12081,12082,12083,19052,19053,19095,19054,x").is_err());
+        assert!(Ports::parse("8850,18851,12080,12081,12082,12083,19052,19053,19095,19054,12084").is_err());
     }
 
     #[test]
@@ -478,6 +516,25 @@ mod tests {
         assert_eq!(s["wsPath"], "/t/keep");
         assert!(s["warp"].get("token").is_none());
         assert_eq!(s["warp"]["private_key"], "k");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_task_gets_a_password_once_and_keeps_it() {
+        let d = dir("tasks");
+        let paths = Paths { data: d.to_string_lossy().into_owned(), bin: String::new(), root: String::new() };
+        let s = load_state(&paths).unwrap();
+        let p = s["tasks"]["subdomainfinder"].as_str().unwrap().to_string();
+        assert!(p.len() >= 32);
+        save_state(&paths, &s).unwrap();
+        assert_eq!(load_state(&paths).unwrap()["tasks"]["subdomainfinder"], p.as_str());
+        // Without one the port is not open to everybody.
+        let c = sing_box_config(&Map::new(), &LIVE_PORTS, &paths);
+        let i = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tasks").unwrap().clone();
+        assert!(i["users"].as_array().unwrap().iter().all(|u| u["password"].as_str().unwrap().len() >= 32));
+        // sing-box takes an empty list of users for "no password needed", and rules match by user name:
+        // a task must not share one with a device profile.
+        assert!(!TASKS.is_empty() && TASKS.iter().all(|t| PROFILES.iter().all(|p| p.name != t.name)));
         let _ = fs::remove_dir_all(&d);
     }
 
