@@ -1676,8 +1676,9 @@ fn tunnel(mut client: TcpStream, req: Req) {
                 ok = loop {
                     match devices::rewrite_first_frame(&mut pending, &|u| devices::admit(&st, selftest, u)) {
                         devices::Frame::Done(who) => {
+                            // Named first, so that a change made from here on closes this tunnel too.
+                            let _ = device_f.set(who.device.clone());
                             let known = still_admitted(&st, &who.device);
-                            let _ = device_f.set(who.device);
                             break known && up_w.write_all(&pending).is_ok();
                         }
                         devices::Frame::Bad => break false,
