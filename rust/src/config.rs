@@ -26,6 +26,28 @@ pub const PROFILES: [Profile; 3] = [
     Profile { name: "tor", label: "Tor (over WARP)", note: "Anonymous, slower; sites see a Tor exit" },
 ];
 
+/// The profiles that can have ads and trackers blocked, and the internal user a device with the switch on
+/// gets instead: the same exit, with the blocklist in front. sing-box tells devices apart only by these, so
+/// the switch is per device without a restart. Tor devices are left alone: a Tor user who refuses what
+/// others load stands out, and nothing here should look at their names.
+pub const BLOCKING: [(&str, &str); 2] = [("auto", "auto-noads"), ("warp", "warp-noads")];
+
+/// The internal user for a device on this profile.
+pub fn user_for(profile: &str, adblock: bool) -> &str {
+    BLOCKING.iter().find(|(p, _)| adblock && *p == profile).map(|(_, u)| *u).unwrap_or(profile)
+}
+/// Every internal user that leaves by this profile's exit. A rule that names a profile must name them all,
+/// or a device with blocking on would fall through to another exit.
+fn users_of(profile: &str) -> Vec<&str> {
+    let mut u = vec![user_for(profile, false)];
+    if user_for(profile, true) != profile { u.push(user_for(profile, true)); }
+    u
+}
+/// All internal users: the profiles, then the ones with blocking.
+pub fn internal_users() -> impl Iterator<Item = &'static str> {
+    PROFILES.iter().map(|p| p.name).chain(BLOCKING.iter().map(|(_, u)| *u))
+}
+
 /// A program with a login of its own on the task port, and the one outbound it leaves by. The name
 /// is its user name there; its password is in state.json under "tasks". A pool of proxies would be
 /// another outbound to name here.
@@ -48,9 +70,10 @@ pub struct Ports {
     pub api: u16,         // sing-box clash API (loopback, secret)
     pub tor_dns: u16,     // tor.exe's own DNSPort (UDP): lookups from the Tor profile
     pub task: u16,        // HTTP proxy with a password per task (TASKS); hostlink takes it to the cluster
+    pub blocked: u16,     // the panel's own counter of what the blocklist refused; Windows picks it at each start
 }
 
-pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084 };
+pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084, blocked: 0 };
 
 impl Ports {
     /// SPHERE_VPN_TEST_PORTS (eleven ports, comma separated, in the order above) is for a test
@@ -72,7 +95,7 @@ impl Ports {
         if let Some(x) = p.iter().find(|x| live.contains(x)) {
             return Err(format!("SPHERE_VPN_TEST_PORTS uses port {x}, which the live panel owns"));
         }
-        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9], task: p[10] })
+        Ok(Ports { ui: p[0], vless: p[1], local: p[2], warp: p[3], tor: p[4], direct: p[5], tor_socks: p[6], tor_control: p[7], api: p[8], tor_dns: p[9], task: p[10], blocked: 0 })
     }
 }
 
@@ -169,9 +192,9 @@ pub fn load_state(paths: &Paths) -> Result<Map<String, Value>, String> {
         s.insert("users".into(), Value::Object(Map::new()));
     }
     if let Some(Value::Object(users)) = s.get_mut("users") {
-        for p in PROFILES.iter() {
-            if !truthy(users.get(p.name)) {
-                users.insert(p.name.into(), Value::from(uuid_v4()));
+        for u in internal_users() {
+            if !truthy(users.get(u)) {
+                users.insert(u.into(), Value::from(uuid_v4()));
             }
         }
     }
@@ -275,8 +298,8 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     let host = ep.next().unwrap_or("");
     let port = ep.next().and_then(|p| p.trim().parse::<f64>().ok()).filter(|p| *p != 0.0 && p.is_finite()).unwrap_or(2408.0);
     let exit = str_of(s, "exit");
-    let users: Vec<Value> = PROFILES.iter()
-        .map(|p| json!({ "name": p.name, "uuid": s.get("users").and_then(|u| u.get(p.name)).cloned().unwrap_or(Value::Null) }))
+    let users: Vec<Value> = internal_users()
+        .map(|n| json!({ "name": n, "uuid": s.get("users").and_then(|u| u.get(n)).cloned().unwrap_or(Value::Null) }))
         .collect();
     // A task without a password (never after load_state) gets one nobody knows, not an open door.
     let tasks: Vec<Value> = TASKS.iter()
@@ -297,6 +320,13 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         // under "dns" below, which its profile picks.
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
+    // What the blocklist names and the exceptions don't, for the devices that asked for it.
+    let blocking: Vec<&str> = BLOCKING.iter().map(|(_, u)| *u).collect();
+    let ads = |more: Value| {
+        let mut r = json!({ "type": "logical", "mode": "and", "rules": [{ "auth_user": blocking, "rule_set": "ads" }, { "rule_set": "ads-allow", "invert": true }] });
+        if let (Some(r), Value::Object(m)) = (r.as_object_mut(), more) { r.extend(m); }
+        r
+    };
     // Tasks come first and leave no way on: each one by its own exit, whatever the default exit is, and
     // never to a private address, typed or behind a name. The last rule refuses what none matched, so
     // a task can't fall through to the rules for devices, which look at user names too.
@@ -313,6 +343,12 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     // everything else is resolved here and checked again, so a public name that
     // points at 127.0.0.1 or 192.168.x.x can't get through.
     rules.extend(no_way_home("remote"));
+    // Ads and trackers, by the name asked for or the one the sniffer found. TCP goes to the panel's counter,
+    // which ends it. UDP (QUIC) is refused here: the browser then tries TCP, so it is counted once.
+    let mut udp = ads(json!({ "action": "reject", "no_drop": true }));
+    udp["rules"][0]["network"] = "udp".into();
+    rules.push(udp);
+    rules.push(ads(json!({ "outbound": "blocked" })));
     // The proxies for this PC (2080-2083) have no password: any program here, or a web page
     // that makes the browser fetch http://127.0.0.1:2080/, can use them. They never carry a
     // connection back to this PC's own loopback, so a request can't loop through sing-box into
@@ -334,12 +370,12 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     rules.push(json!({ "auth_user": ["tor"], "outbound": "tor" }));
     rules.push(json!({ "inbound": ["remote"], "action": "resolve" }));
     rules.extend(no_way_home("remote"));
-    rules.push(json!({ "inbound": ["remote"], "network": "udp", "auth_user": ["auto"], "outbound": "udp-exit" }));
+    rules.push(json!({ "inbound": ["remote"], "network": "udp", "auth_user": users_of("auto"), "outbound": "udp-exit" }));
     rules.push(json!({ "inbound": ["remote"], "network": "udp", "outbound": "warp" }));
     rules.push(json!({ "inbound": ["local-warp"], "outbound": "warp" }));
     rules.push(json!({ "inbound": ["local-tor"], "outbound": "tor" }));
     rules.push(json!({ "inbound": ["local-direct"], "outbound": "direct" }));
-    rules.push(json!({ "auth_user": ["warp"], "outbound": "warp" }));
+    rules.push(json!({ "auth_user": users_of("warp"), "outbound": "warp" }));
 
     json!({
         "log": { "level": "warn", "timestamp": true, "output": join(&paths.data, "sing-box.log") },
@@ -355,6 +391,8 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
                 { "type": "https", "tag": "doh-default", "server": "1.1.1.1", "detour": "udp-exit" },
                 { "type": "udp", "tag": "tor-dns", "server": "127.0.0.1", "server_port": ports.tor_dns },
                 { "type": "local", "tag": "boot" },
+                // The panel's counter: it knows no name, and answers so.
+                { "type": "udp", "tag": "blocked", "server": "127.0.0.1", "server_port": ports.blocked },
             ],
             "rules": [
                 // DNSPort knows only A, AAAA and PTR. "No such record" for the HTTPS and SVCB
@@ -365,7 +403,8 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
                 { "inbound": ["local-tor"], "action": "route", "server": "tor-dns" },
                 // Onion names mean nothing to an ordinary resolver, and must not be shown to one.
                 { "domain_suffix": [".onion"], "action": "predefined", "rcode": "NXDOMAIN" },
-                { "auth_user": ["auto"], "action": "route", "server": "doh-default" },
+                ads(json!({ "action": "route", "server": "blocked", "disable_cache": true })),
+                { "auth_user": users_of("auto"), "action": "route", "server": "doh-default" },
                 { "inbound": ["local"], "action": "route", "server": "doh-default" },
             ],
             "final": "doh",
@@ -393,6 +432,8 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         "outbounds": [
             { "type": "socks", "tag": "tor", "server": "127.0.0.1", "server_port": ports.tor_socks, "version": "5" },
             { "type": "direct", "tag": "direct" },
+            // Not an exit: the panel's counter, which takes what the blocklist refuses and closes it.
+            { "type": "socks", "tag": "blocked", "server": "127.0.0.1", "server_port": ports.blocked, "version": "5" },
             { "type": "selector", "tag": "exit", "outbounds": EXITS, "default": exit, "interrupt_exist_connections": false },
             // UDP from remote devices on the Default-exit profile. Never Direct (see the route
             // rules); the server switches it to 'tor' while Tor is the default, and Tor can't
@@ -401,6 +442,12 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
         ],
         "route": {
             "rules": rules,
+            // Both files are watched: sing-box takes a new list or exception while it runs. A broken one
+            // would keep it from starting, so blocklist::ensure() comes before every start.
+            "rule_set": [
+                { "type": "local", "tag": "ads", "format": "binary", "path": crate::blocklist::list_file(paths) },
+                { "type": "local", "tag": "ads-allow", "format": "source", "path": crate::blocklist::allow_file(paths) },
+            ],
             "final": "exit",
             "default_domain_resolver": "doh",
         },
@@ -534,7 +581,7 @@ mod tests {
         assert!(i["users"].as_array().unwrap().iter().all(|u| u["password"].as_str().unwrap().len() >= 32));
         // sing-box takes an empty list of users for "no password needed", and rules match by user name:
         // a task must not share one with a device profile.
-        assert!(!TASKS.is_empty() && TASKS.iter().all(|t| PROFILES.iter().all(|p| p.name != t.name)));
+        assert!(!TASKS.is_empty() && TASKS.iter().all(|t| internal_users().all(|u| u != t.name)));
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -545,6 +592,19 @@ mod tests {
         assert_eq!(exit_plan("direct", "warp", "warp"), vec![("exit", "direct".into(), "warp".into())]);
         assert!(exit_plan("warp", "warp", "warp").is_empty());
         assert!(privacy_rank("tor") > privacy_rank("warp") && privacy_rank("warp") > privacy_rank("direct"));
+    }
+
+    #[test]
+    fn every_rule_for_a_profile_covers_its_devices_with_blocking() {
+        let paths = Paths { data: "d".into(), bin: "b".into(), root: "r".into() };
+        let c = sing_box_config(&Map::new(), &LIVE_PORTS, &paths);
+        assert_eq!(c["inbounds"][0]["users"].as_array().unwrap().len(), PROFILES.len() + BLOCKING.len());
+        for r in c["route"]["rules"].as_array().unwrap().iter().chain(c["dns"]["rules"].as_array().unwrap()) {
+            let Some(users) = r["auth_user"].as_array() else { continue };
+            for (p, u) in BLOCKING { assert_eq!(users.iter().any(|x| x == p), users.iter().any(|x| x == u), "{r}"); }
+        }
+        assert!(BLOCKING.iter().all(|(p, _)| *p != "tor"));
+        assert_eq!((user_for("tor", true), user_for("warp", true), user_for("warp", false)), ("tor", "warp-noads", "warp"));
     }
 
     #[test]

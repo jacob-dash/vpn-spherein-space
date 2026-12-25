@@ -64,6 +64,13 @@
       <p class="hint" id="path-note">The old address keeps working until the next move, so devices on a subscription follow it. Devices with an imported link stop working after that.</p>
       <div class="row"><button class="btn" type="submit">Save</button><button id="move-path" class="link" type="button">Move it now</button></div>
     </form>
+    <form id="ads-form">
+      <h3>Ad blocking</h3>
+      <label class="field">Never block (one site per line)
+        <textarea id="ads-allow" rows="3" spellcheck="false" autocapitalize="off" placeholder="example.com"></textarea></label>
+      <p class="hint" id="ads-note"></p>
+      <div class="row"><button class="btn" type="submit">Save</button><span class="hint">Switch blocking on per device, with the shield.</span></div>
+    </form>
     <form id="tor-form">
       <h3>Tor</h3>
       <label class="field">Exit countries <input id="tor-countries" type="text" placeholder="Any (for example: de, nl, ch)" autocomplete="off"></label>

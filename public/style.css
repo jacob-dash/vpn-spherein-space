@@ -133,6 +133,8 @@ button:focus-visible, summary:focus-visible, .exit:focus-visible { outline: 2px 
 .profile .name { display: flex; align-items: center; gap: 7px; }
 .device-main { min-width: 0; }
 .device-main .note { overflow-wrap: anywhere; }
+.icon-btn[aria-checked="true"] { color: var(--up); }
+.icon-btn[aria-checked="true"] svg { fill: color-mix(in srgb, var(--up) 30%, transparent); }
 .icon-btn.danger:hover { color: var(--down); }
 .hint { color: var(--muted); font-size: .86em; }
 
@@ -146,7 +148,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .add-device { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
 .field { display: grid; gap: 5px; color: var(--ink2); font-size: .9em; }
 .settings form { display: grid; gap: 10px; align-content: start; }
-.settings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.settings { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .details[open] .settings { margin-top: 14px; }
 
