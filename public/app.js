@@ -344,7 +344,8 @@ function adblock(b) {
     : b.failed ? 'The list could not be fetched yet; it is tried again by itself' : 'Fetching the list…';
 }
 function settings(s) {
-  adblock(s.blocklist);
+  $('ads-form').hidden = !s.blocklist;   // an older server behind this page knows nothing of it
+  if (s.blocklist) adblock(s.blocklist);
   const st = s.settings;
   if (document.activeElement !== $('path-rotation') && !$('path-form').dataset.dirty) $('path-rotation').value = st.pathRotation;
   const parts = [`Tunnel address moved ${ago(st.pathMovedAt)}`];

@@ -36,8 +36,8 @@ const URL: &str = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/
 /// The list has about 104,000 names. Far fewer means a cut or wrong file, far more would cost memory.
 const MIN_ENTRIES: usize = 30_000;
 const MAX_ENTRIES: usize = 300_000;
-/// Refused connections being ended at one time; more than that are simply closed.
-const MAX_TAKEN: u64 = 64;
+/// Refused connections being ended at one time; the next ones wait their turn.
+const MAX_TAKEN: u64 = 128;
 const MAX_BYTES: u64 = 12 << 20;
 pub const MAX_ALLOWED: usize = 200;
 pub const EVERY_MS: u64 = 86_400_000;
@@ -53,8 +53,14 @@ fn meta_file(paths: &Paths) -> String { join(&paths.data, "blocklist.json") }
 
 fn sha(b: &[u8]) -> String { crate::util::hex(ring::digest::digest(&ring::digest::SHA256, b).as_ref()) }
 
-pub fn read_meta(paths: &Paths) -> Map<String, Value> {
-    fs::read(meta_file(paths)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+pub fn read_meta(paths: &Paths) -> Map<String, Value> { meta(paths).unwrap_or_default() }
+/// The same for a caller that writes it back: a file that cannot be read just now is not an empty one.
+pub fn meta(paths: &Paths) -> std::io::Result<Map<String, Value>> {
+    match fs::read(meta_file(paths)) {
+        Ok(b) => Ok(serde_json::from_slice::<Value>(&b).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
 }
 pub fn write_meta(paths: &Paths, m: &Map<String, Value>) -> std::io::Result<()> {
     write_atomic(Path::new(&meta_file(paths)), Value::Object(m.clone()).to_string().as_bytes())
@@ -118,38 +124,49 @@ fn parse(text: &str) -> Result<Vec<String>, String> {
 // -------------------------------------------------------------- files ----
 /// Makes sure sing-box can load both files. True when a real list is in place.
 pub fn ensure(paths: &Paths, s: &Map<String, Value>) -> std::io::Result<bool> {
-    write_allowed(paths, s)?;
+    let exceptions = write_allowed(paths, s);   // an error here must not keep the list from being checked
     let want = read_meta(paths).get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
     let have = fs::read(list_file(paths)).ok();
-    if have.is_some_and(|b| sha(&b) == want) { return Ok(true); }
+    if have.is_some_and(|b| sha(&b) == want) { return exceptions.map(|_| true); }
     write_atomic(Path::new(&list_file(paths)), EMPTY)?;
     // Forgotten, so that the next download is due at once.
     let mut m = read_meta(paths);
     if m.remove("sha256").is_some() | m.remove("entries").is_some() { write_meta(paths, &m)?; }
-    Ok(false)
+    exceptions.map(|_| false)
 }
 
-/// Compiles names with the pinned sing-box (`run`), checks that it can read the result, and puts it in
-/// place. On any error the list there was stays.
-pub fn install(paths: &Paths, names: &[String], now_ms: u64, run: &dyn Fn(&[&str]) -> Result<String, String>) -> Result<(), String> {
+/// Writes both files again as they are, for a sing-box that may have read them just before a change and
+/// begun to watch them just after it.
+pub fn again(paths: &Paths) -> std::io::Result<()> {
+    for f in [list_file(paths), allow_file(paths)] { write_atomic(Path::new(&f), &fs::read(&f)?)?; }
+    Ok(())
+}
+
+/// Compiles names with the pinned sing-box (`run`) and checks that it can read the result. This can take
+/// minutes on a busy PC, so no lock may be held meanwhile.
+pub fn compile(paths: &Paths, names: &[String], run: &dyn Fn(&[&str]) -> Result<String, String>) -> Result<Vec<u8>, String> {
     let (src, new) = (join(&paths.data, "ads.build.json"), join(&paths.data, "ads.build.srs"));
     let done = (|| {
         let first = names.first().ok_or("no names")?;
         fs::write(&src, json!({ "version": 2, "rules": [{ "domain_suffix": names }] }).to_string()).map_err(|e| e.to_string())?;
         run(&["rule-set", "compile", "--output", &new, &src])?;
         run(&["rule-set", "match", "-f", "binary", &new, first])?;   // fails on a file it cannot read
-        let b = fs::read(&new).map_err(|e| e.to_string())?;
-        // The list first: until blocklist.json names it too, ensure() would replace it, never trust it.
-        write_atomic(Path::new(&list_file(paths)), &b).map_err(|e| e.to_string())?;
-        let mut m = read_meta(paths);
-        m.insert("sha256".into(), sha(&b).into());
-        m.insert("entries".into(), names.len().into());
-        m.insert("fetched".into(), now_ms.into());
-        write_meta(paths, &m).map_err(|e| e.to_string())
+        fs::read(&new).map_err(|e| e.to_string())
     })();
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&new);
     done
+}
+
+/// Puts a compiled list in place.
+pub fn install(paths: &Paths, list: &[u8], entries: usize, now_ms: u64) -> std::io::Result<()> {
+    let mut m = meta(paths)?;
+    // The list first: until blocklist.json names it too, ensure() would replace it, never trust it.
+    write_atomic(Path::new(&list_file(paths)), list)?;
+    m.insert("sha256".into(), sha(list).into());
+    m.insert("entries".into(), entries.into());
+    m.insert("fetched".into(), now_ms.into());
+    write_meta(paths, &m)
 }
 
 /// Fetches the list through the proxy on `port` (WARP: the home network does not see it) and checks it.
@@ -162,7 +179,7 @@ pub fn fetch(paths: &Paths, port: u16) -> Result<Vec<String>, String> {
     parse(&text?)
 }
 
-/// Runs the pinned sing-box for install(). The PC can be busy: compiling takes under a
+/// Runs the pinned sing-box for compile(). The PC can be busy: compiling takes under a
 /// second of CPU, but has taken half a minute.
 pub fn run_sing_box(paths: &Paths, pinned: &[(String, String)], args: &[&str]) -> Result<String, String> {
     let exe = join(&paths.bin, "sing-box.exe");
@@ -182,18 +199,23 @@ pub struct Counter {
     pub blocked: Arc<AtomicU64>,
 }
 
+/// A free loopback port for TCP and UDP that is none of `not`. UDP is asked first: Windows gives UDP ports out
+/// from 49152 up, but TCP ones from wherever the PC is set to, here from 1024, where the services live. It
+/// also keeps whole runs of ports back, so there are many tries.
+fn free_port(not: &[u16]) -> std::io::Result<(TcpListener, UdpSocket, u16)> {
+    let mut last = std::io::Error::other("no free port");
+    for _ in 0..500 {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = udp.local_addr()?.port();
+        if not.contains(&port) { continue; }
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) { Ok(tcp) => return Ok((tcp, udp, port)), Err(e) => last = e }
+    }
+    Err(last)
+}
+
 impl Counter {
-    pub fn start(so_far: u64) -> std::io::Result<Counter> {
-        let mut tries = 0;
-        let (tcp, udp, port) = loop {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            let port = tcp.local_addr()?.port();
-            match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-                Ok(udp) => break (tcp, udp, port),
-                Err(e) if tries >= 20 => return Err(e),
-                Err(_) => tries += 1,
-            }
-        };
+    pub fn start(so_far: u64, not: &[u16]) -> std::io::Result<Counter> {
+        let (tcp, udp, port) = free_port(not)?;
         let blocked = Arc::new(AtomicU64::new(so_far));
         let (a, b) = (blocked.clone(), blocked.clone());
         let ok = spawn_thread("blocked-dns", 64 * 1024, move || {
@@ -210,10 +232,15 @@ impl Counter {
             for c in tcp.incoming() {
                 let Ok(c) = c else { continue };
                 b.fetch_add(1, Ordering::Relaxed);
-                if busy.load(Ordering::Relaxed) >= MAX_TAKEN { continue; }   // dropped: just as refused
+                // Never just dropped: sing-box would log that as an error, with the name in it.
+                while busy.load(Ordering::Relaxed) >= MAX_TAKEN { std::thread::sleep(Duration::from_millis(5)); }
                 busy.fetch_add(1, Ordering::Relaxed);
                 let done = busy.clone();
-                if !spawn_thread("blocked", 64 * 1024, move || { let _ = take(c); done.fetch_sub(1, Ordering::Relaxed); }) { busy.fetch_sub(1, Ordering::Relaxed); }
+                let spare = c.try_clone();
+                if !spawn_thread("blocked", 64 * 1024, move || { let _ = take(c); done.fetch_sub(1, Ordering::Relaxed); }) {
+                    busy.fetch_sub(1, Ordering::Relaxed);
+                    if let Ok(c) = spare { let _ = take(c); }
+                }
             }
         });
         if ok { Ok(Counter { port, blocked }) } else { Err(std::io::Error::other("no thread")) }
@@ -238,8 +265,8 @@ fn no_such_name(q: &[u8]) -> Option<(Vec<u8>, bool)> {
 /// Accepts one SOCKS5 connection and ends it. A refusal would be an error to sing-box, which writes errors
 /// to its log with the name in them; a connection that closes is not.
 fn take(mut c: TcpStream) -> std::io::Result<()> {
-    c.set_read_timeout(Some(Duration::from_secs(2)))?;
-    c.set_write_timeout(Some(Duration::from_secs(2)))?;
+    c.set_read_timeout(Some(Duration::from_secs(10)))?;
+    c.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut b = [0u8; 256];
     c.read_exact(&mut b[..2])?;
     let n = b[1] as usize;
@@ -302,9 +329,50 @@ mod tests {
         assert_eq!(fs::read(list_file(&paths)).unwrap(), EMPTY);
         assert_eq!(Value::Object(read_meta(&paths)), json!({ "blocked": 7 }));
         // A failed install leaves the list alone.
-        assert!(install(&paths, &["a.com".into()], 1, &|_| Err("no".into())).is_err());
+        assert!(compile(&paths, &["a.com".into()], &|_| Err("no".into())).is_err());
         assert_eq!(fs::read(list_file(&paths)).unwrap(), EMPTY);
+        install(&paths, b"new", 3, 9).unwrap();
+        assert!(ensure(&paths, &s).unwrap());
+        assert_eq!(read_meta(&paths)["blocked"], 7);
+        again(&paths).unwrap();
+        assert_eq!(fs::read(list_file(&paths)).unwrap(), b"new");
+        // Exceptions that cannot be written do not keep a broken list from being replaced.
+        fs::write(list_file(&paths), b"ne").unwrap();
+        fs::remove_file(allow_file(&paths)).unwrap();
+        fs::create_dir(allow_file(&paths)).unwrap();
+        assert!(ensure(&paths, &s).is_err());
+        assert_eq!(fs::read(list_file(&paths)).unwrap(), EMPTY);
+        // A file that cannot be read is not an empty one.
+        fs::remove_file(meta_file(&paths)).unwrap();
+        fs::create_dir(meta_file(&paths)).unwrap();
+        assert!(meta(&paths).is_err());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// However many come at once, each is accepted before it is closed: sing-box logs a failed one by name.
+    #[test]
+    fn a_burst_of_refused_connections_is_accepted_whole() {
+        let c = Counter::start(5, &[]).unwrap();
+        assert!(c.port >= 1024);
+        let n = MAX_TAKEN as usize * 2;
+        let port = c.port;
+        let taken = std::thread::scope(|s| {
+            let all: Vec<_> = (0..n).map(|_| s.spawn(move || -> std::io::Result<bool> {
+                let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+                s.set_read_timeout(Some(Duration::from_secs(30)))?;
+                s.write_all(&[5, 1, 0])?;
+                let mut b = [0u8; 10];
+                s.read_exact(&mut b[..2])?;
+                s.write_all(b"\x05\x01\x00\x03\x06ad.com\x01\xbb")?;
+                s.read_exact(&mut b)?;
+                let ok = b[1] == 0;
+                Ok(ok && s.read(&mut b)? == 0)
+            })).collect();
+            all.into_iter().map(|t| t.join().unwrap()).filter(|r| matches!(r, Ok(true))).count()
+        });
+        assert_eq!(taken, n);
+        assert_eq!(c.blocked.load(Ordering::SeqCst), 5 + n as u64);
+        for _ in 0..50 { let (_, _, p) = free_port(&[port]).unwrap(); assert_ne!(p, port); }
     }
 
     #[test]

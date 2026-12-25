@@ -70,12 +70,17 @@ pub struct Ports {
     pub api: u16,         // sing-box clash API (loopback, secret)
     pub tor_dns: u16,     // tor.exe's own DNSPort (UDP): lookups from the Tor profile
     pub task: u16,        // HTTP proxy with a password per task (TASKS); hostlink takes it to the cluster
-    pub blocked: u16,     // the panel's own counter of what the blocklist refused; Windows picks it at each start
+    pub blocked: u16,     // the panel's own counter of what the blocklist refused; Windows picks it at each start.
+                          // 0: there is none, and the configuration comes without the blocklist
 }
 
 pub const LIVE_PORTS: Ports = Ports { ui: 8850, vless: 8851, local: 2080, warp: 2081, tor: 2082, direct: 2083, tor_socks: 9052, tor_control: 9053, api: 9095, tor_dns: 9054, task: 2084, blocked: 0 };
 
 impl Ports {
+    /// Every port with a fixed number.
+    pub fn fixed(&self) -> [u16; 11] {
+        [self.ui, self.vless, self.local, self.warp, self.tor, self.direct, self.tor_socks, self.tor_control, self.api, self.tor_dns, self.task]
+    }
     /// SPHERE_VPN_TEST_PORTS (eleven ports, comma separated, in the order above) is for a test
     /// copy next to the live panel; the bool says whether it is set. A list that isn't exactly
     /// eleven ports is refused instead of quietly falling back to the live ones.
@@ -377,7 +382,7 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
     rules.push(json!({ "inbound": ["local-direct"], "outbound": "direct" }));
     rules.push(json!({ "auth_user": users_of("warp"), "outbound": "warp" }));
 
-    json!({
+    let mut config = json!({
         "log": { "level": "warn", "timestamp": true, "output": join(&paths.data, "sing-box.log") },
         "dns": {
             // Lookups for WARP and Direct traffic go over DNS-over-HTTPS through WARP, so the home
@@ -457,7 +462,19 @@ pub fn sing_box_config(s: &Map<String, Value>, ports: &Ports, paths: &Paths) -> 
             // "default" here. This file is rewritten with every switch, so it alone decides
             // which exit a restarted sing-box starts on.
         },
-    })
+    });
+    if ports.blocked == 0 {
+        // Better a VPN that lets ads through than none.
+        let mut drop = |at: &str, is: &dyn Fn(&Value) -> bool| if let Some(l) = config.pointer_mut(at).and_then(Value::as_array_mut) { l.retain(|v| !is(v)); };
+        let ads = |v: &Value| v["rules"][0]["rule_set"] == "ads";
+        let counter = |v: &Value| v["tag"] == "blocked";
+        drop("/route/rules", &ads);
+        drop("/dns/rules", &ads);
+        drop("/dns/servers", &counter);
+        drop("/outbounds", &counter);
+        drop("/route/rule_set", &|_| true);
+    }
+    config
 }
 
 pub fn save_sing_box(paths: &Paths, s: &Map<String, Value>, ports: &Ports) -> std::io::Result<()> {
@@ -605,6 +622,17 @@ mod tests {
         }
         assert!(BLOCKING.iter().all(|(p, _)| *p != "tor"));
         assert_eq!((user_for("tor", true), user_for("warp", true), user_for("warp", false)), ("tor", "warp-noads", "warp"));
+    }
+
+    /// Without the counter nothing may point at it, or sing-box would not start.
+    #[test]
+    fn without_the_counter_the_configuration_has_no_blocklist() {
+        let paths = Paths { data: "d".into(), bin: "b".into(), root: "r".into() };
+        let of = |blocked| sing_box_config(&Map::new(), &Ports { blocked, ..LIVE_PORTS }, &paths);
+        let (with, without) = (of(1), of(0));
+        for w in ["\"blocked\"", "\"ads\"", "ads-allow"] { assert!(with.to_string().contains(w) && !without.to_string().contains(w), "{w}"); }
+        let len = |c: &Value, at: &str| c.pointer(at).unwrap().as_array().unwrap().len();
+        for (at, n) in [("/route/rules", 2), ("/dns/rules", 1), ("/dns/servers", 1), ("/outbounds", 1), ("/route/rule_set", 2)] { assert_eq!(len(&with, at) - len(&without, at), n, "{at}"); }
     }
 
     #[test]

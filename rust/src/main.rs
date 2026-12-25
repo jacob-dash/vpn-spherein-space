@@ -232,7 +232,8 @@ struct App {
     stats_dirty: AtomicBool,
     blocked: Arc<AtomicU64>,             // how much the blocklist refused, in all (blocklist.json)
     blocklist_error: Mutex<Option<String>>,
-    blocklist_files: Mutex<()>,          // one writer of the blocklist's files at a time
+    blocklist_files: Mutex<()>,          // one writer of the blocklist's files at a time; held only while writing
+    blocklist_written: Mutex<Option<Instant>>,   // a change sing-box may have missed (blocklist_keeper)
     mutate: Mutex<()>,   // one state-changing request at a time
     started: Instant,
     pinned: Vec<(String, String)>,   // file -> sha256, from bin.sha256
@@ -345,8 +346,8 @@ fn supervise(idx: usize, exe: String, args: Vec<String>, log_file: String) {
         util::cap_foreign_log(&log_file, 2 * util::log_cap(), false);
         // A rule-set sing-box cannot read would keep it from starting at all.
         if name == "sing-box" {
-            let st = lock(&a.state).clone();
             let _one = lock(&a.blocklist_files);
+            let st = lock(&a.state).clone();
             if let Err(e) = blocklist::ensure(&a.paths, &st) { log!("could not check the blocklist files: {e}"); }
         }
         let helpers_ok = name != "tor" || a.tor_helpers.iter().all(|f| verify_binary(&a.paths, &a.pinned, f).is_ok());
@@ -654,9 +655,8 @@ fn close_tunnels(device: Option<&str>) -> usize {
     n
 }
 
-fn device_exists(id: &str) -> bool {
-    id == SELFTEST || devices::list(&lock(&app().state)).iter().any(|d| d.get("id").and_then(Value::as_str) == Some(id))
-}
+/// Is what a tunnel was let in by (`st`) still how things are?
+fn still_admitted(st: &Map<String, Value>, id: &str) -> bool { devices::same_access(st, &lock(&app().state), id) }
 
 fn device_name(id: &str) -> String {
     devices::list(&lock(&app().state)).iter().find(|d| d.get("id").and_then(Value::as_str) == Some(id))
@@ -808,6 +808,16 @@ fn blocklist_keeper() {
     let mut failed_at: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(20));
+        // sing-box reads the files early in its start and watches them from late in it: a change in between
+        // is written once more when the start is well over.
+        let (running, started) = { let i = lock(&a.procs[0].info); (i.running, i.started) };
+        if running && started.elapsed() >= Duration::from_secs(60) {
+            let _one = lock(&a.blocklist_files);
+            let written = lock(&a.blocklist_written).take();
+            if written.is_some_and(|w| w < started + Duration::from_secs(60)) {
+                if let Err(e) = blocklist::again(&a.paths) { log!("could not write the blocklist again: {e}"); }
+            }
+        }
         let meta = blocklist::read_meta(&a.paths);
         let have = truthy(meta.get("entries"));
         let fetched = meta.get("fetched").and_then(Value::as_u64).unwrap_or(0);
@@ -816,8 +826,11 @@ fn blocklist_keeper() {
         let due = !have || now >= fetched.saturating_add(blocklist::EVERY_MS) || fetched > now;
         if !due || failed_at.map(|t| t.elapsed() < pause).unwrap_or(false) || !lock(&a.procs[0].info).running { continue; }
         let r = blocklist::fetch(&a.paths, a.ports.warp).and_then(|names| {
+            let list = blocklist::compile(&a.paths, &names, &|args| blocklist::run_sing_box(&a.paths, &a.pinned, args))?;
             let _one = lock(&a.blocklist_files);
-            blocklist::install(&a.paths, &names, now, &|args| blocklist::run_sing_box(&a.paths, &a.pinned, args)).map(|_| names.len())
+            blocklist::install(&a.paths, &list, names.len(), now).map_err(|e| e.to_string())?;
+            *lock(&a.blocklist_written) = Some(Instant::now());
+            Ok(names.len())
         });
         failed_at = r.is_err().then(Instant::now);
         match &r {
@@ -831,18 +844,18 @@ fn blocklist_keeper() {
 // The exceptions: saved, then written for the running sing-box, which takes them at once.
 fn set_allowed(list: Vec<String>) -> Result<(), Fail> {
     let a = app();
-    change(|st| {
-        st.insert("adblockAllow".into(), Value::from(list));
-        let _one = lock(&a.blocklist_files);
-        blocklist::write_allowed(&a.paths, st).map_err(|e| Fail::Internal(format!("cannot write the exceptions: {e}")))
-    })
+    change(|st| { st.insert("adblockAllow".into(), Value::from(list)); Ok(()) })?;
+    let _one = lock(&a.blocklist_files);
+    let st = lock(&a.state).clone();
+    *lock(&a.blocklist_written) = Some(Instant::now());
+    blocklist::write_allowed(&a.paths, &st).map_err(|e| Fail::Internal(format!("cannot write the exceptions: {e}")))
 }
 
 fn save_blocked() {
     let a = app();
     let n = a.blocked.load(Ordering::Relaxed);
     let _one = lock(&a.blocklist_files);
-    let mut m = blocklist::read_meta(&a.paths);
+    let Ok(mut m) = blocklist::meta(&a.paths) else { return };   // next minute
     if m.get("blocked").and_then(Value::as_u64).unwrap_or(0) == n { return; }
     m.insert("blocked".into(), Value::from(n));
     if let Err(e) = blocklist::write_meta(&a.paths, &m) { log!("could not save the blocked count: {e}"); }
@@ -1077,7 +1090,7 @@ fn read_request(s: &mut TcpStream, deadline: Instant) -> Result<Req, u16> {
     Ok(req)
 }
 
-const BODY_LIMIT: usize = 10_000;
+const BODY_LIMIT: usize = 60_000;   // 200 exceptions of the greatest length
 
 // Err(400 | 408 | 413): the status to answer with.
 fn read_body(s: &mut TcpStream, req: &Req, deadline: Instant) -> Result<Vec<u8>, u16> {
@@ -1624,7 +1637,7 @@ fn tunnel(mut client: TcpStream, req: Req) {
         let (Ok(c2), Ok(u2)) = (client.try_clone(), up.try_clone()) else { break 'pipe };
         lock(&a.live).insert(key, Live { device: device.clone(), up: up_bytes.clone(), down: down_bytes.clone(), proven: proven_flag.clone(), client: c2, upstream: u2 });
         registered = true;
-        if let Some(d) = device.get() { if !device_exists(d) { break 'pipe; } }
+        if let Some(d) = device.get() { if !still_admitted(&st, d) { break 'pipe; } }
         let mut head = Vec::with_capacity(1024);
         head.extend_from_slice(req.method.as_bytes());
         head.push(b' ');
@@ -1663,7 +1676,7 @@ fn tunnel(mut client: TcpStream, req: Req) {
                 ok = loop {
                     match devices::rewrite_first_frame(&mut pending, &|u| devices::admit(&st, selftest, u)) {
                         devices::Frame::Done(who) => {
-                            let known = device_exists(&who.device);
+                            let known = still_admitted(&st, &who.device);
                             let _ = device_f.set(who.device);
                             break known && up_w.write_all(&pending).is_ok();
                         }
@@ -1913,9 +1926,9 @@ fn main() {
         }
     }
     let so_far = blocklist::read_meta(&paths).get("blocked").and_then(Value::as_u64).unwrap_or(0);
-    let blocked = match blocklist::Counter::start(so_far) {
+    let blocked = match blocklist::Counter::start(so_far, &ports.fixed()) {
         Ok(c) => { ports.blocked = c.port; c.blocked }
-        Err(e) => { log!("cannot start the counter for blocked names: {e}; exiting"); std::process::exit(1); }
+        Err(e) => { log!("cannot start the counter for blocked names: {e}. Nothing is blocked until the next start"); Arc::new(AtomicU64::new(so_far)) }
     };
     let written = config::save_state(&paths, &state)
         .and_then(|_| config::save_sing_box(&paths, &state, &ports))
@@ -1947,7 +1960,7 @@ fn main() {
         procs: [Proc::new("sing-box"), Proc::new("tor")],
         tor_progress: AtomicU32::new(0), testing: AtomicBool::new(false), tunnels: Mutex::new(Tunnels::default()), mutate: Mutex::new(()),
         live: Mutex::new(HashMap::new()), next_tunnel: AtomicU64::new(1), selftest: Mutex::new(None),
-        stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false), blocked, blocklist_error: Mutex::new(None), blocklist_files: Mutex::new(()),
+        stats: Mutex::new(stats), stats_dirty: AtomicBool::new(false), blocked, blocklist_error: Mutex::new(None), blocklist_files: Mutex::new(()), blocklist_written: Mutex::new(None),
         started: Instant::now(), pinned, tor_helpers, job,
     });
     let started = spawn_thread("supervise-sing-box", 256 * 1024, move || supervise(0, sb_exe, sb_args, sb_log))

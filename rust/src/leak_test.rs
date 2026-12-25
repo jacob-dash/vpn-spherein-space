@@ -396,7 +396,7 @@ impl Env {
         let dir = d.to_string_lossy().into_owned();
         let mut ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port(), blocked: 0 };
         let paths = Paths { data: dir.clone(), bin: bin(), root: String::new() };
-        let counter = blocklist::Counter::start(0).unwrap();
+        let counter = blocklist::Counter::start(0, &ports.fixed()).unwrap();
         ports.blocked = counter.port;
         let cert = rcgen::generate_simple_self_signed(vec!["1.1.1.1".to_string()]).unwrap();
         #[allow(deprecated)]   // "no post-quantum algorithms": fine for a fake on loopback
@@ -918,6 +918,11 @@ fn ads_are_refused_only_for_the_devices_that_asked() {
                 e.main_crash();
                 assert!(blocklist::ensure(&e.paths, &e.state).unwrap());
                 e.ad("auto-noads", exit, "other.example.net", true);
+                // Many at once, more than the counter takes at a time.
+                let port = e.port_of("warp-noads");
+                let burst: Vec<u16> = (0..200).map(|_| e.probe("a burst of blocked names".into(), &["nothing"])).collect();
+                std::thread::scope(|s| for n in burst { s.spawn(move || tcp_probe(port, &format!("pub-{n}.other.example.net"), 443)); });
+                std::thread::sleep(Duration::from_secs(1));
                 // The log keeps no name that was refused.
                 let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap_or_default();
                 let named: Vec<&str> = log.lines().filter(|l| l.contains("ads.example.net") || l.contains("other.example.net")).collect();
@@ -1041,7 +1046,8 @@ impl Env {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let root = env!("CARGO_MANIFEST_DIR").replace('/', "\\");
         let from = Paths { data: String::new(), bin: bin(), root: root.trim_end_matches("\\rust").to_string() };
-        blocklist::install(&self.paths, &names, 1, &|args| blocklist::run_sing_box(&from, &crate::read_manifest(&from), args)).unwrap();
+        let list = blocklist::compile(&self.paths, &names, &|args| blocklist::run_sing_box(&from, &crate::read_manifest(&from), args)).unwrap();
+        blocklist::install(&self.paths, &list, names.len(), 1).unwrap();
         std::thread::sleep(Duration::from_secs(2));
     }
     fn allow(&mut self, names: &[&str]) {
