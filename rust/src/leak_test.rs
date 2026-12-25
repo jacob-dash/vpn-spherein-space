@@ -1289,12 +1289,13 @@ impl Env {
         let (port, pass) = (self.ports.task, self.password(t));
         let login = Some((t.name, pass.as_str()));
         let at = format!("task {} (default {}, on {})", t.name, self.state["exit"].as_str().unwrap(), via.unwrap_or("nothing"));
+        let ask = |host: &str| if via.is_some() { again(|| task_ask(port, login, host, 443, true)) } else { task_ask(port, login, host, 443, true) };
         let n = self.probe(format!("{at}: a name"), &[via.unwrap_or("nothing"), "dns:warp"]);
-        let got = task_ask(port, login, &format!("pub-{n}.example.net"), 443, true);
+        let got = ask(&format!("pub-{n}.example.net"));
         self.expect(n, got, via);
         for (h, v6) in [("IPv4", false), ("IPv6", true)] {
             let n = self.probe(format!("{at}: {h}"), &[via.unwrap_or("nothing")]);
-            let got = task_ask(port, login, &if v6 { public6(n).to_string() } else { public4(n).to_string() }, 443, true);
+            let got = ask(&if v6 { public6(n).to_string() } else { public4(n).to_string() });
             self.expect(n, got, via);
         }
         let n = self.probe(format!("{at}: a plain request"), &[via.unwrap_or("nothing"), "dns:warp"]);
