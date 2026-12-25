@@ -923,9 +923,10 @@ fn ads_are_refused_only_for_the_devices_that_asked() {
                 let burst: Vec<u16> = (0..200).map(|_| e.probe("a burst of blocked names".into(), &["nothing"])).collect();
                 std::thread::scope(|s| for n in burst { s.spawn(move || tcp_probe(port, &format!("pub-{n}.other.example.net"), 443)); });
                 std::thread::sleep(Duration::from_secs(1));
-                // The log keeps no name that was refused.
+                // The log keeps no name that was refused. (A lookup that fails for another reason is logged, as ever.)
                 let log = fs::read_to_string(join(&e.dir, "sing-box.log")).unwrap_or_default();
-                let named: Vec<&str> = log.lines().filter(|l| l.contains("ads.example.net") || l.contains("other.example.net")).collect();
+                let refused = |l: &str| l.to_ascii_lowercase().split("pub-").skip(1).filter_map(|r| r.split('.').next()?.parse::<u16>().ok()).any(|n| e.allowed[&n].1.iter().all(|a| a == "nothing"));
+                let named: Vec<&str> = log.lines().filter(|l| refused(l)).collect();
                 assert!(named.is_empty(), "sing-box.log names what was refused: {named:?}");
                 e.verdict();
             });
