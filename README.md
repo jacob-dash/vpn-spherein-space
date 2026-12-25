@@ -54,6 +54,7 @@ The panel (`sphere-vpn`) runs [sing-box](https://sing-box.sagernet.org/) and [To
 
 **On the PC itself**
 - `127.0.0.1:2080` is an HTTP + SOCKS5 proxy on the default exit; `2081` is WARP only, `2082` is Tor only, `2083` is Direct.
+- `127.0.0.1:2084` is the **task port**: an HTTP proxy where each task (a program such as the Subdomain Finder) has its own name and password and leaves by one fixed exit.
 
 **Checks and supervision**
 - Exit tests at start and every 30 minutes: exit IP, country, WARP and Tor confirmation, response time and download speed. A remote test goes the whole way a phone does.
@@ -116,6 +117,7 @@ flowchart LR
 - **Profiles and names.** The *Tor* profile hands hostnames to Tor unresolved. The *Default exit* profile resolves them first and connects to the address, also while Tor is the default, so `.onion` sites work only on the *Tor* profile.
 - **UDP never uses Direct for remote devices.** sing-box picks a UDP association's route from its first packet, and later packets in the same association can name any address. Through Direct, a device could reach this PC or the LAN. Remote UDP therefore goes through WARP. On the *Default exit* profile it is sent to Tor while Tor is the default, so it fails, because Tor cannot carry UDP. The *Tor* profile refuses UDP outright, QUIC included; only DNS packets are answered.
 - **Local proxies never loop back.** The proxies on `127.0.0.1:2080-2083` refuse `localhost` and loopback destinations, both typed and resolved. Names are resolved and checked again; the Tor-only proxy passes names to Tor unresolved. For UDP only the first packet of an association is checked.
+- **Tasks have one exit and no way round it.** The task port `2084` is for programs that must never leave another way. A task signs in with its name and password and leaves by the exit written next to its name (`TASKS` in `rust/src/config.rs`; so far `subdomainfinder` by WARP), whatever the default exit is. If that exit is down, the connection fails. TCP only. Private, loopback and other non-public addresses are refused, typed or behind a name; names are resolved by `1.1.1.1` over DNS-over-HTTPS through WARP. Without the right name and password nothing gets through. sing-box says `200` to a `CONNECT` before it has reached the other side, so a refusal shows as a closed connection.
 - **Switching exits.** A change of default exit updates the two selectors (`exit` for TCP, `udp-exit` for remote UDP) in a safe order: UDP first when moving to Tor, TCP first when leaving it. If the second change fails, the first is undone. `sing-box.json` is rewritten with every switch, so a sing-box that crashes comes back on the current exit. A switch to a more private exit closes the connections still leaving through a less private one.
 
 ### What the leak test proves
@@ -199,7 +201,7 @@ The original Node panel (`src/`) was removed on 2026-12-22, after two weeks of t
 A second copy can run next to the live panel without touching its files or processes:
 
 ```powershell
-$env:SPHERE_VPN_TEST_PORTS = "18850,18851,12080,12081,12082,12083,19052,19053,19095,19054"
+$env:SPHERE_VPN_TEST_PORTS = "18850,18851,12080,12081,12082,12083,19052,19053,19095,19054,12084"
 $env:SPHERE_VPN_DATA = "C:\temp\vpn-test"
 $env:SPHERE_VPN_BIN = "<live data folder>\bin"   # optional: only read and run
 dist\sphere-vpn.exe
@@ -216,7 +218,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | `SPHERE_VPN_DATA` | `%LOCALAPPDATA%\sphere-vpn` | Data folder: state, results, generated configs, logs. |
 | `SPHERE_VPN_BIN` | `<data>\bin` | Folder that holds `sing-box.exe` and `tor\tor.exe`. |
 | `SPHERE_VPN_ROOT` | the folder above the exe (`dist\..`) | Repository root, for `public\` and `bin.sha256`. |
-| `SPHERE_VPN_TEST_PORTS` | unset (live ports) | Ten ports for a test copy, in this order: ui, vless, local, warp, tor, direct, tor-socks, tor-control, api, tor-dns. |
+| `SPHERE_VPN_TEST_PORTS` | unset (live ports) | Eleven ports for a test copy, in this order: ui, vless, local, warp, tor, direct, tor-socks, tor-control, api, tor-dns, task. |
 | `SPHERE_VPN_LOG_CAP` | `1048576` | Size in bytes at which `server.log` rotates. sing-box and Tor logs rotate at twice this. |
 | `SPHERE_AUTH_PUBLIC_KEY_FILE` | `%LOCALAPPDATA%\sphere-auth\signing.pub` | The gateway's Ed25519 public key (PEM). Re-read when the file changes. |
 | `SPHERE_OWNER_IDS` | unset | Owner GitHub user ids, separated by commas or spaces. Takes precedence over the gateway config. |
@@ -232,6 +234,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 | 2081 | SOCKS5, WARP only (also Tor's upstream and the WARP test) | loopback |
 | 2082 | SOCKS5, Tor only | loopback |
 | 2083 | SOCKS5, Direct only (test baseline) | loopback |
+| 2084 | HTTP proxy, a name and password per task, one fixed exit each | loopback; `hostlink` carries it to the cluster, where only that task's pod may reach it |
 | 9052 / 9053 | Tor SOCKS / control port (cookie auth) | loopback |
 | 9054 (UDP) | Tor's `DNSPort`: DNS packets from the *Tor* profile and `2082` | loopback |
 | 9095 | sing-box Clash API (secret) | loopback |
@@ -240,7 +243,7 @@ Everything is set by environment variables. Nothing secret is read from the repo
 
 | File | Contents |
 | --- | --- |
-| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit. **Private.** |
+| `state.json` | WARP key, internal VLESS UUIDs (`users`) and path (`internalPath`), devices (UUID, subscription secret), public WebSocket path (and the previous one while it still works), path-move setting, Tor settings, sing-box API secret, default exit, one password per task (`tasks`; remove one and restart the panel to get a new one). **Private.** |
 | `gateway-open.json` | `{"open": [...]}` for the gateway's `openFile`: the tunnel path, the previous one during its grace period, and each device's `/s/<secret>`. Rewritten on every save. |
 | `results.json` | Last exit test results. |
 | `history.jsonl` | One line per exit test (time, exit, ok, ms, Mbps; no errors or addresses). Cut back to the newest 3,000 lines past 512 KB. |
@@ -354,7 +357,7 @@ After a deliberate upgrade (verify the download's signature or published checksu
 | Every page request is 401 | No valid assertion: the gateway's public key file is missing, or the request did not come through the gateway with `Host: vpn.spherein.space`. |
 | 401 even when signed in | No owner ids could be read (logged once), or the session's `sub` is not on the list. |
 | 403 "Sign in with your security key." | The session was not made with a security key. Only `/api/state` works without one. |
-| A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly ten ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
+| A test copy exits with code 2 | `SPHERE_VPN_TEST_PORTS` needs exactly eleven ports, none of them live ones, and `SPHERE_VPN_DATA` must name a separate folder. |
 | Remote devices are slow | Remote speed is capped by the home upload. Compare the remote test with the local WARP test on the page. |
 
 ## License

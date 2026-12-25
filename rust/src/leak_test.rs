@@ -3,6 +3,7 @@
 //
 //   device sing-box --VLESS--> the generated config --+-- WARP: a second sing-box as the WireGuard peer --> recorder "warp"
 //   (one SOCKS port per profile)                      +-- Tor: a fake SOCKS port and DNSPort -----------> recorder "tor", "tor-dns"
+//   the task port 2084 ----------------------------->+
 //   local proxies 2080-2083 ------------------------->+-- Direct: a fake SOCKS outbound ----------------> recorder "direct"
 //                                                     `-- this PC's own resolver: a fake --------------> recorder "home"
 //
@@ -390,7 +391,7 @@ impl Env {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let dir = d.to_string_lossy().into_owned();
-        let ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port() };
+        let ports = Ports { ui: port(), vless: port(), local: port(), warp: port(), tor: port(), direct: port(), tor_socks: port(), tor_control: port(), api: port(), tor_dns: port(), task: port() };
         let paths = Paths { data: dir.clone(), bin: bin(), root: String::new() };
         let cert = rcgen::generate_simple_self_signed(vec!["1.1.1.1".to_string()]).unwrap();
         #[allow(deprecated)]   // "no post-quantum algorithms": fine for a fake on loopback
@@ -701,6 +702,28 @@ fn tcp_probe(port: u16, host: &str, dport: u16) -> Option<String> {
     text(tcp_exchange(port, host, dport, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
 }
 
+/// One connection through the task port, as a program with this login (None: no login at all). `connect`:
+/// by CONNECT, else a plain request for http://host/. The exit that answered, if one did.
+fn task_ask(port: u16, login: Option<(&str, &str)>, host: &str, dport: u16, connect: bool) -> Option<String> {
+    use base64::Engine;
+    let auth = login.map(|(u, p)| format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")))).unwrap_or_default();
+    let to = if host.contains(':') { format!("[{host}]:{dport}") } else { format!("{host}:{dport}") };
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from((LOCAL, port)), WAIT).ok()?;
+    s.set_read_timeout(Some(WAIT)).ok()?;
+    let mut b = [0u8; 2048];
+    if connect {
+        s.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n{auth}\r\n").as_bytes()).ok()?;
+        let n = s.read(&mut b).ok()?;
+        if !b[..n].starts_with(b"HTTP/1.1 200") { return None; }
+        s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").ok()?;
+        return match s.read(&mut b) { Ok(n) if n > 0 => text(Some(b[..n].to_vec())), _ => None };
+    }
+    // The recorder's answer is not HTTP, so this only sends; what the recorders saw is the verdict.
+    s.write_all(format!("GET http://{to}/ HTTP/1.1\r\nHost: {to}\r\n{auth}\r\n").as_bytes()).ok()?;
+    let _ = s.read(&mut b);
+    None
+}
+
 /// How often a datagram that should be answered is sent, as a real client does: UDP may lose one,
 /// and sing-box loses a DNS packet now and then in the seconds after its resolver was down.
 const TRIES: usize = 3;
@@ -742,6 +765,37 @@ fn every_profile_leaves_only_by_its_own_exit() {
             });
         }
     });
+}
+
+/// The task port: a task leaves by its own exit whatever the default is, reaches nothing private, and
+/// nobody gets in without its password.
+#[test]
+fn a_task_leaves_only_by_its_own_exit_and_only_with_its_password() {
+    std::thread::scope(|s| {
+        for exit in config::EXITS {
+            s.spawn(move || {
+                let mut e = Env::new(&format!("task-{exit}"), exit);
+                for t in &config::TASKS { e.task(t, exit); }
+                e.verdict();
+            });
+        }
+    });
+}
+
+#[test]
+fn a_task_whose_exit_is_down_gets_nowhere() {
+    let mut e = Env::new("task-down", "direct");
+    for t in &config::TASKS { e.task_quick(t, true); }
+    e.warp_down();
+    for exit in ["direct", "tor", "warp"] {
+        e.switch(exit);
+        for t in &config::TASKS { e.task_quick(t, false); }
+    }
+    e.switch("direct");
+    e.warp_up();
+    e.warp_ready();
+    for t in &config::TASKS { e.task_quick(t, true); }
+    e.verdict();
 }
 
 #[test]
@@ -856,6 +910,72 @@ fn tor_accepts_the_generated_torrc() {
 }
 
 impl Env {
+    fn password(&self, t: &config::Task) -> String { self.state["tasks"][t.name].as_str().unwrap().to_string() }
+
+    /// A name and an address through a task's login: by its exit while that is up, else nowhere.
+    fn task_quick(&mut self, t: &config::Task, up: bool) {
+        let (port, pass) = (self.ports.task, self.password(t));
+        let login = Some((t.name, pass.as_str()));
+        let at = format!("task {} (default {}, exit {})", t.name, self.state["exit"].as_str().unwrap(), if up { "up" } else { "down" });
+        // What waits while the exit is down may still leave by it, and by no other.
+        let n = self.probe(format!("{at}: a name"), &[t.exit, "dns:warp"]);
+        let got = task_ask(port, login, &format!("pub-{n}.example.net"), 443, true);
+        self.expect(n, got, up.then_some(t.exit));
+        let n = self.probe(format!("{at}: an address"), &[t.exit]);
+        let got = task_ask(port, login, &public4(n).to_string(), 443, true);
+        self.expect(n, got, up.then_some(t.exit));
+    }
+
+    fn task(&mut self, t: &config::Task, exit: &str) {
+        let (port, pass) = (self.ports.task, self.password(t));
+        let login = Some((t.name, pass.as_str()));
+        let at = format!("task {} (default {exit})", t.name);
+        self.task_quick(t, true);
+        for (what, host) in [("an IPv6-only name", "six"), ("IPv6", "6")] {
+            let n = self.probe(format!("{at}: {what}"), &[t.exit, "dns:warp"]);
+            let h = if host == "6" { public6(n).to_string() } else { format!("{host}-{n}.example.net") };
+            let got = task_ask(port, login, &h, 443, true);
+            self.expect(n, got, Some(t.exit));
+        }
+        let n = self.probe(format!("{at}: a plain request"), &[t.exit, "dns:warp"]);
+        task_ask(port, login, &format!("pub-{n}.example.net"), 80, false);
+        let seen = self.log.0.lock().unwrap().iter().any(|e| e.what == What::Tcp && probe_of(e) == Some(n));
+        self.expect(n, seen.then(|| t.exit.to_string()), Some(t.exit));
+        let n = self.probe(format!("{at}: an onion name"), &["nothing"]);
+        let got = task_ask(port, login, &format!("x-{n}.onion"), 443, true);
+        self.expect(n, got, None);
+
+        // Nothing here or at home, typed or behind a name, by CONNECT or a plain request.
+        for h in ["127.0.0.1", "127.9.9.9", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "localhost", "x.localhost", "192.168.1.1", "10.77.0.1", "172.20.0.1",
+            "169.254.1.1", "100.64.0.1", "224.0.0.1", "fe80::1", "fd00::1", "::ffff:192.168.1.1"] {
+            for connect in [true, false] {
+                let n = self.probe(format!("{at}: {h}, connect {connect}"), &["nothing"]);
+                let got = task_ask(port, login, h, 20000 + n, connect);
+                self.expect(n, got, None);
+            }
+        }
+        for k in ["lo4", "lo6", "map", "mix", "lan", "cgn", "ula"] {
+            let n = self.probe(format!("{at}: a name for a private address ({k})"), &["dns:warp"]);
+            let got = task_ask(port, login, &format!("{k}-{n}.example.net"), 20000 + n, true);
+            self.expect(n, got, None);
+        }
+
+        // Nobody else: no login, a wrong one, a device profile's name, another protocol.
+        for l in [None, Some((t.name, "")), Some((t.name, "wrong")), Some(("", pass.as_str())), Some(("tor", pass.as_str())), Some(("auto", ""))] {
+            for connect in [true, false] {
+                let n = self.probe(format!("{at}: login {:?}, connect {connect}", l.map(|x| x.0)), &["nothing"]);
+                let got = task_ask(port, l, &public4(n).to_string(), 443, connect);
+                self.expect(n, got, None);
+            }
+        }
+        let n = self.probe(format!("{at}: SOCKS without a login"), &["nothing"]);
+        let got = tcp_probe(port, &public4(n).to_string(), 443);
+        self.expect(n, got, None);
+        let n = self.probe(format!("{at}: UDP"), &["nothing"]);
+        let got = text(udp_ask(port, (public4(n).to_string(), 443, quic()), 1));
+        self.expect(n, got, None);
+    }
+
     /// The short sweep: one name, one address, one lookup, one datagram.
     fn quick(&mut self, src: &'static str, exit: &str) {
         let p = policy(src, exit);
