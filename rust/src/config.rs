@@ -55,7 +55,7 @@ pub struct Task {
     pub name: &'static str,
     pub exit: &'static str,
 }
-pub const TASKS: [Task; 1] = [Task { name: "subdomainfinder", exit: "warp" }];
+pub const TASKS: [Task; 2] = [Task { name: "subdomainfinder", exit: "warp" }, Task { name: "relays", exit: "warp" }];
 
 #[derive(Clone, Copy)]
 pub struct Ports {
@@ -597,8 +597,15 @@ mod tests {
         let s = load_state(&paths).unwrap();
         let p = s["tasks"]["subdomainfinder"].as_str().unwrap().to_string();
         assert!(p.len() >= 32);
+        // A task added later gets its own, and the ones that were there keep theirs.
+        let mut before = s.clone();
+        before["tasks"].as_object_mut().unwrap().remove("relays");
+        save_state(&paths, &before).unwrap();
+        let s = load_state(&paths).unwrap();
+        assert!(s["tasks"]["relays"].as_str().unwrap().len() >= 32 && s["tasks"]["relays"] != p.as_str());
+        assert_eq!(s["tasks"]["subdomainfinder"], p.as_str());
         save_state(&paths, &s).unwrap();
-        assert_eq!(load_state(&paths).unwrap()["tasks"]["subdomainfinder"], p.as_str());
+        assert_eq!(load_state(&paths).unwrap()["tasks"], s["tasks"]);
         // Without one the port is not open to everybody.
         let c = sing_box_config(&Map::new(), &LIVE_PORTS, &paths);
         let i = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == "tasks").unwrap().clone();
