@@ -10,9 +10,9 @@
 // rotation, and leaving out a proxy that stopped working.
 //
 // A task on a pool starts on "refused" and goes back to it when no proxy works. It never falls back to
-// WARP, Tor or the home address. Nor does an older exe that is put back: while a task is on a pool its
-// password is under "poolTasks" instead of "tasks", so an exe that knows no pools refuses it. The proxies are dialled through WARP, so their seller does not see the
-// home address, the home network does not see them, and a private address leads nowhere.
+// WARP, Tor or the home address. Nor does an older exe that is put back: while a task is on anything but
+// its exit in config::TASKS its password is under "poolTasks" instead of "tasks", so an exe that knows only
+// that exit refuses it. The proxies are dialled through WARP, so their seller does not see the home address, the home network does not see them, and a private address leads nowhere.
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
@@ -272,7 +272,7 @@ pub fn task_use(s: &State, t: &Task) -> Use {
 }
 
 /// Where a task's password is kept: see the top of this file.
-fn password_key(s: &State, t: &Task) -> &'static str { if matches!(task_use(s, t).exit, Exit::Pool(_)) { "poolTasks" } else { "tasks" } }
+fn password_key(s: &State, t: &Task) -> &'static str { if task_use(s, t).exit == Exit::Fixed(t.exit.into()) { "tasks" } else { "poolTasks" } }
 pub fn password(s: &State, t: &Task) -> Option<String> {
     s.get(password_key(s, t)).and_then(|x| x.get(t.name)).and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string)
 }
@@ -384,6 +384,10 @@ pub fn steer(api: crate::Api, s: &State, h: &Health, slots: &mut Slots, t: &Task
     if slot.held.1 < 2 && close_others(api, &sel, &slot.held.0) { slot.held.1 += 1; }
     Ok(want)
 }
+
+/// Moves a task to the exit just saved for it. sing-box's file says it already, so when the running one does
+/// not take the move (tried twice), `restart` has it start from the file: the task never stays on its old exit.
+pub fn settle(mut steer: impl FnMut() -> bool, restart: impl FnOnce()) { if !steer() && !steer() { restart(); } }
 
 /// Ends the connections that left through this selector by an outbound that is not in `keep`. False when
 /// some may be left.
@@ -584,13 +588,39 @@ mod tests {
         assert!(remove_pool(&mut s, &pool).is_err());
         set_task(&mut s, T.name, "tor", "fixed", 30).unwrap();
         assert_eq!(sel(&s)["default"], "tor");
+        // Nor on Tor: the older exe has one exit per task, and it is WARP.
+        assert!(s["tasks"].get(T.name).is_none());
+        assert_eq!(password(&s, T).unwrap(), "pw");
+        set_task(&mut s, T.name, T.exit, "fixed", 30).unwrap();
         assert_eq!((password(&s, T).unwrap().as_str(), &s["tasks"][T.name]), ("pw", &json!("pw")));
+        assert!(s["poolTasks"].get(T.name).is_none());
         remove_pool(&mut s, &pool).unwrap();
         assert!(set_task(&mut s, T.name, &format!("pool:{pool}"), "job", 30).is_err());
         assert!(set_task(&mut s, T.name, "direct", "fixed", 30).is_err() && set_task(&mut s, "x", "warp", "fixed", 30).is_err());
         // A pool that is gone from a hand-edited file refuses too.
         s["taskUse"][T.name]["exit"] = "pool:gone".into();
         assert_eq!(sel(&s)["default"], REFUSED);
+    }
+
+    #[test]
+    fn a_move_that_sing_box_does_not_take_ends_in_a_restart() {
+        let (mut s, h, _, pool) = with(1);
+        set_task(&mut s, T.name, &format!("pool:{pool}"), "fixed", 30).unwrap();
+        // How often moving fails; whether it was restarted; where the running one stands without a restart.
+        for (fails, restarted, on) in [(0, false, true), (1, false, true), (9, true, false)] {
+            let (left, now, again) = (std::cell::Cell::new(fails), Mutex::new("warp".to_string()), std::cell::Cell::new(false));
+            let api = |m: &str, p: &str, b: Option<Value>| -> Result<Option<Value>, String> {
+                match m {
+                    "PUT" if left.get() > 0 => { left.set(left.get() - 1); Err("timeout".into()) }
+                    "PUT" => { *now.lock().unwrap() = b.unwrap()["name"].as_str().unwrap().into(); Ok(None) }
+                    _ if p == "/connections" => Ok(Some(json!({ "connections": [] }))),
+                    _ => Ok(Some(json!({ "now": *now.lock().unwrap() }))),
+                }
+            };
+            let mut slots = Slots::new();
+            settle(|| steer(&api, &s, &h, &mut slots, T, 1, false).is_ok(), || again.set(true));
+            assert_eq!((again.get(), now.lock().unwrap().starts_with("p-")), (restarted, on), "{fails} failure(s)");
+        }
     }
 
     /// A sing-box with one selector and one open connection per proxy.

@@ -983,7 +983,7 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
         for exit in config::EXITS {
             s.spawn(move || {
                 let mut e = Env::new(&format!("pool-{exit}"), exit);
-                let t = &config::TASKS[0];
+                let (t, other) = (&config::TASKS[0], &config::TASKS[1]);
                 e.allowed.get_mut(&0).unwrap().1.insert("dns:warp".into());   // the proxy with a name; never "dns:home" for it (below)
                 let ids = proxies::add(&mut e.state, "50.0.0.1:1080:me:pass-a\nhttp://me:pass-b@50.0.0.2:8080\ngate-0.example.net:1080:me:pass-c\n50.0.0.1:1080:me:wrong\nhttp://me:wrong@50.0.0.2:8080\n50.0.0.9:1080:me:x", "socks5", "").unwrap();
                 let good = proxies::set_pool(&mut e.state, None, "good", &ids[..3]).unwrap();
@@ -993,6 +993,7 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 // Not applied, not tested: nowhere to go.
                 assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
                 e.pool_probe(t, None);
+                e.task_quick(other, true);   // the other task stays on its exit while this one has none
                 proxies::apply(&mut e.state);
                 e.restart_with_state();
                 assert_eq!(e.pool.steer(t, false).unwrap(), proxies::REFUSED);
@@ -1004,6 +1005,7 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 assert_eq!(e.pool.steer(t, false).unwrap(), format!("p-{}", ids[0]));
                 e.pool_probe(t, Some("proxy-a"));
                 e.pool_private(t);
+                e.task_quick(other, true);
                 for src in ["auto", "auto-noads", "warp", "tor", "local"] { e.quick(src, exit); }
 
                 // A new one per job, asked for by the task itself, and only with its password.
@@ -1013,6 +1015,23 @@ fn a_task_on_a_pool_leaves_only_by_its_proxies() {
                 }
                 assert_eq!(e.ask_control(Some(t.name), "/now").unwrap()["proxy"], "Proxy 1");
                 assert_eq!((e.ask_control(None, "/next"), e.ask_control(Some("tor"), "/next")), (None, None));
+                e.pool_probe(t, Some("proxy-a"));
+
+                // Two tasks on one pool: each asks for itself and moves only itself. Then the other one goes back.
+                assert_eq!(e.ask_control(Some(other.name), "/next").unwrap()["exit"], other.exit);
+                e.use_pool(other, &good, "job");
+                assert_eq!(e.pool.steer(other, false).unwrap(), format!("p-{}", ids[0]));
+                assert_eq!(e.ask_control(Some(other.name), "/next").unwrap()["proxy"], "Proxy 2");
+                e.pool_probe(other, Some("proxy-b"));
+                e.pool_probe(t, Some("proxy-a"));
+                e.use_pool(other, &empty, "job");
+                assert_eq!(e.pool.steer(other, false).unwrap(), proxies::REFUSED);
+                e.pool_probe(other, None);
+                e.pool_probe(t, Some("proxy-a"));
+                proxies::set_task(&mut e.state, other.name, other.exit, "fixed", 30).unwrap();
+                *e.pool.state.lock().unwrap() = e.state.clone();
+                assert_eq!(e.pool.steer(other, false).unwrap(), other.exit);
+                e.task_quick(other, true);
                 e.pool_probe(t, Some("proxy-a"));
 
                 // The one in use dies with a connection open: noticed, left out, and the connection ends.
@@ -1331,10 +1350,13 @@ impl Env {
             self.expect(n, got, None);
         }
     }
-    /// A task's question to the panel through its own login; with another name it has the task's password.
+    /// A task's question to the panel through its own login; with a name that is no task's it has the first one's password.
     fn ask_control(&self, user: Option<&str>, path: &str) -> Option<Value> {
         use base64::Engine;
-        let auth = user.map(|u| format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{}", self.password(&config::TASKS[0]))))).unwrap_or_default();
+        let auth = user.map(|u| {
+            let t = config::TASKS.iter().find(|t| t.name == u).unwrap_or(&config::TASKS[0]);
+            format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{}", self.password(t))))
+        }).unwrap_or_default();
         let host = proxies::CONTROL_HOST;
         let mut s = TcpStream::connect_timeout(&SocketAddr::from((LOCAL, self.ports.task)), WAIT).ok()?;
         s.set_read_timeout(Some(WAIT)).ok()?;

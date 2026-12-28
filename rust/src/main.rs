@@ -1676,7 +1676,10 @@ fn proxy_change(login: &str, body: &Map<String, Value>) -> Result<Resp, String> 
         _ => return Ok(error(400, "Unknown action")),
     };
     answer(r, || {
-        if action != "test" && action != "label" { let _ = steer(None, false); }
+        if action == "task" {
+            let t = config::TASKS.iter().find(|t| t.name == text("task"));
+            proxies::settle(|| steer(t, false).is_ok(), || { log!("sing-box did not take a task's new exit; restarting it"); restart_sing_box(); });
+        } else if action != "test" && action != "label" { let _ = steer(None, false); }
         log!("{login} changed the proxies: {action}");
     })
 }
